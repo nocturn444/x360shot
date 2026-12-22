@@ -2,3 +2,6 @@ build/
 xsdk/
 host_test
 *.log
+__pycache__/
+*.so
+dist/

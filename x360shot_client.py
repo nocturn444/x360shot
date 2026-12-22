@@ -3,7 +3,9 @@
 import ctypes
 import http.client
 import os
+import shutil
 import socket
+import subprocess
 import struct
 import time
 import urllib.parse
@@ -11,18 +13,33 @@ from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SO_PATH = os.path.join(HERE, "libx360shot_dec.so")
-_lib = ctypes.CDLL(SO_PATH)
-_lib.x3s_lz4_decompress.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32]
-_lib.x3s_lz4_decompress.restype = ctypes.c_uint32
-_lib.x3s_rle_decompress.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32]
-_lib.x3s_rle_decompress.restype = ctypes.c_uint32
-_lib.x3s_to_rgb.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
-_lib.x3s_to_rgb.restype = None
-_lib.x3s_tile_to_rgb.argtypes = [
-    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32,
-    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
-]
-_lib.x3s_tile_to_rgb.restype = None
+
+
+def _load_decoder_lib():
+    if not os.path.exists(SO_PATH):
+        src = os.path.join(HERE, "x360shot_dec.c")
+        gcc = shutil.which("gcc") or shutil.which("cc")
+        if not gcc or not os.path.exists(src):
+            raise FileNotFoundError(
+                f"Missing {SO_PATH}. Build it with: gcc -O2 -shared -fPIC -o {SO_PATH} {src}"
+            )
+        subprocess.run([gcc, "-O2", "-shared", "-fPIC", "-o", SO_PATH, src], check=True)
+    lib = ctypes.CDLL(SO_PATH)
+    lib.x3s_lz4_decompress.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32]
+    lib.x3s_lz4_decompress.restype = ctypes.c_uint32
+    lib.x3s_rle_decompress.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32]
+    lib.x3s_rle_decompress.restype = ctypes.c_uint32
+    lib.x3s_to_rgb.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+    lib.x3s_to_rgb.restype = None
+    lib.x3s_tile_to_rgb.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+    ]
+    lib.x3s_tile_to_rgb.restype = None
+    return lib
+
+
+_lib = _load_decoder_lib()
 
 MAGIC = b"X3S1"
 FLAG_EXT_CODEC = 0x0010
@@ -300,10 +317,20 @@ def estimate_image_tokens(w: int, h: int) -> dict:
 
 
 class SmartShotClient:
-    """Token- & FPS-aware capture helper wrapping BridgeClient (keep-alive HTTPS -> Termux bridge v4)."""
-    def __init__(self, bridge_cli):
+    """Token-, FPS-, and reuse-aware capture helper wrapping BridgeClient (keep-alive HTTPS -> Termux bridge v4/v5)."""
+    def __init__(self, bridge_cli, auto_min_reuse_pct: float = 10.0, auto_probe_every: int = 8):
         self.cli = bridge_cli
         self.cache = TileSessionCache()
+        self.auto_min_reuse_pct = auto_min_reuse_pct
+        self.auto_probe_every = auto_probe_every
+        self._auto_mode = "tile"
+        self._full_since_probe = 0
+
+    def reset_auto(self):
+        """Reset adaptive tile<->full selector (call after launching/switching titles)."""
+        self.cache.reset()
+        self._auto_mode = "tile"
+        self._full_since_probe = 0
 
     def _xshot(self, cmd: str, out_path: str, use_cache: bool = False, skip_if_unchanged: bool = True):
         qs = urllib.parse.urlencode({"cmd": cmd})
@@ -321,6 +348,42 @@ class SmartShotClient:
         meta["http_ms"] = round((t1 - t0) * 1000.0, 1)
         meta["dec_ms"] = round((t2 - t1) * 1000.0, 1)
         meta["total_ms"] = round((t2 - t0) * 1000.0, 1)
+        return meta
+
+    def _adaptive_shot(self, fmt: str, out_path: str, mode: str, codec: str, accel: int, skip_if_unchanged: bool):
+        if mode != "auto":
+            if mode == "tile":
+                cmd = f"SHOT tile {fmt} {codec} {accel} 1 1 {self.cache.frame_id} {self.cache.dict_gen}"
+                return self._xshot(cmd, out_path, use_cache=True, skip_if_unchanged=skip_if_unchanged)
+            return self._xshot(f"SHOT full {fmt} 1 {codec} {accel}", out_path, use_cache=False, skip_if_unchanged=False)
+
+        probing = False
+        chosen = self._auto_mode
+        if chosen == "full" and self._full_since_probe >= self.auto_probe_every:
+            chosen = "tile"
+            probing = True
+
+        if chosen == "tile":
+            cmd = f"SHOT tile {fmt} {codec} {accel} 1 1 {self.cache.frame_id} {self.cache.dict_gen}"
+            meta = self._xshot(cmd, out_path, use_cache=True, skip_if_unchanged=skip_if_unchanged)
+            total_tiles = meta.get("skip", 0) + meta.get("ref", 0) + meta.get("new", 0)
+            reused = meta.get("skip", 0) + meta.get("ref", 0)
+            reuse_pct = round((reused * 100.0) / total_tiles, 1) if total_tiles > 0 else 0.0
+            meta["auto_selected"] = "tile_probe" if probing else "tile"
+            meta["reuse_pct"] = reuse_pct
+            if not meta.get("reset", False) and total_tiles > 0:
+                if reuse_pct < self.auto_min_reuse_pct:
+                    self._auto_mode = "full"
+                    self._full_since_probe = 0
+                else:
+                    self._auto_mode = "tile"
+                    self._full_since_probe = 0
+            return meta
+
+        meta = self._xshot(f"SHOT full {fmt} 1 {codec} {accel}", out_path, use_cache=False, skip_if_unchanged=False)
+        self._full_since_probe += 1
+        meta["auto_selected"] = "full"
+        meta["reuse_pct"] = None
         return meta
 
     def state(self) -> dict:
@@ -348,14 +411,8 @@ class SmartShotClient:
     def crop(self, out_path: str, x: int, y: int, w: int, h: int, fmt: str = "bgr888"):
         return self._xshot(f"SHOT crop {x} {y} {w} {h} {fmt} 1", out_path, use_cache=False, skip_if_unchanged=False)
 
-    def hd(self, out_path: str, mode: str = "tile", codec: str = "rle", accel: int = 1, skip_if_unchanged: bool = True):
-        if mode == "tile":
-            cmd = f"SHOT tile rgb565 {codec} {accel} 1 1 {self.cache.frame_id} {self.cache.dict_gen}"
-            return self._xshot(cmd, out_path, use_cache=True, skip_if_unchanged=skip_if_unchanged)
-        return self._xshot(f"SHOT full rgb565 1 {codec} {accel}", out_path, use_cache=False, skip_if_unchanged=False)
+    def hd(self, out_path: str, mode: str = "auto", codec: str = "rle", accel: int = 1, skip_if_unchanged: bool = True):
+        return self._adaptive_shot("rgb565", out_path, mode=mode, codec=codec, accel=accel, skip_if_unchanged=skip_if_unchanged)
 
-    def lossless(self, out_path: str, mode: str = "tile", codec: str = "lz4", accel: int = 3, skip_if_unchanged: bool = True):
-        if mode == "tile":
-            cmd = f"SHOT tile bgr888 {codec} {accel} 1 1 {self.cache.frame_id} {self.cache.dict_gen}"
-            return self._xshot(cmd, out_path, use_cache=True, skip_if_unchanged=skip_if_unchanged)
-        return self._xshot(f"SHOT full bgr888 1 {codec} {accel}", out_path, use_cache=False, skip_if_unchanged=False)
+    def lossless(self, out_path: str, mode: str = "auto", codec: str = "lz4", accel: int = 3, skip_if_unchanged: bool = True):
+        return self._adaptive_shot("bgr888", out_path, mode=mode, codec=codec, accel=accel, skip_if_unchanged=skip_if_unchanged)
