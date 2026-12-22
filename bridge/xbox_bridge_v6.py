@@ -269,9 +269,10 @@ class XShotPool:
         try:
             rep = self.text_cmd("PING", timeout=3.0)
             self.v5_capable = ("v5" in rep)
+            return bool(self.v5_capable)
         except Exception:
-            self.v5_capable = False
-        return bool(self.v5_capable)
+            # Do not cache False on transient/unloaded plugin errors
+            return False
 
 
 XSHOT = XShotPool()
@@ -1051,6 +1052,7 @@ def handle_pilot(req):
 
         # Baseline probe before starting motion
         p0 = lan_screen_probe(reset=True)
+        p = p0
         base_hash = p0["hash"]
         trace.append({"t_ms": 0, "pct": 0.0, "luma": p0["luma"]})
 
@@ -1424,7 +1426,12 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         if length > 24 * 1024 * 1024:
             return self.send_json(413, {"error": "too large"})
-        req = json.loads(self.rfile.read(length) or b"{}")
+        try:
+            req = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(req, dict):
+                raise ValueError("JSON body must be an object")
+        except Exception as e:
+            return self.send_json(400, {"error": f"invalid json: {e}"})
         if self.path == "/pair":
             code = str(req.get("code", "")).strip()
             th = str(req.get("token_hash", "")).strip().lower()

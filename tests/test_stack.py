@@ -120,6 +120,7 @@ class MockXboxServers:
             threading.Thread(target=self._handle_xbdm, args=(conn,), daemon=True).start()
 
     def _handle_xbdm(self, conn):
+        r = None
         try:
             conn.sendall(b"201- connected\r\n")
             r = conn.makefile("rb")
@@ -142,6 +143,11 @@ class MockXboxServers:
         except OSError:
             pass
         finally:
+            if r is not None:
+                try:
+                    r.close()
+                except OSError:
+                    pass
             conn.close()
 
     def _xshot_loop(self):
@@ -155,6 +161,7 @@ class MockXboxServers:
             threading.Thread(target=self._handle_xshot, args=(conn,), daemon=True).start()
 
     def _handle_xshot(self, conn):
+        r = None
         try:
             r = conn.makefile("rb")
             while True:
@@ -221,6 +228,11 @@ class MockXboxServers:
         except OSError:
             pass
         finally:
+            if r is not None:
+                try:
+                    r.close()
+                except OSError:
+                    pass
             conn.close()
 
 

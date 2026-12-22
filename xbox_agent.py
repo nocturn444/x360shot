@@ -308,6 +308,11 @@ class BridgeClient:
                 data = r.read()
                 resp_hdrs = {k.lower(): v for k, v in r.getheaders()}
                 return r.status, resp_hdrs, data
+            except TimeoutError:
+                self.close()
+                # Never retry non-idempotent POSTs after a timeout (action may already have executed)
+                if method.upper() != "GET" or attempt == 1:
+                    raise
             except (OSError, http.client.HTTPException):
                 self.close()
                 if attempt == 1:
