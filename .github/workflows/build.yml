@@ -1,0 +1,75 @@
+name: Build x360shot.xex
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check disk & free space if needed
+        run: |
+          df -h
+          avail=$(df -BG / | awk 'NR==2 {gsub("G","",$4); print $4}')
+          if [ "$avail" -lt 18 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+            df -h
+          fi
+
+      - name: Checkout x360shot
+        uses: actions/checkout@v4
+
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex texinfo libgmp-dev libmpfr-dev libmpc-dev curl xz-utils patch python3 cmake ninja-build git
+
+      - name: Checkout xenosworks/xsdk
+        uses: actions/checkout@v4
+        with:
+          repository: xenosworks/xsdk
+          path: xsdk
+
+      - name: Cache powerpc-xsdk-elf toolchain
+        id: cache-tc
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/xsdk-gcc
+          key: xsdk-gcc-${{ hashFiles('xsdk/tools/toolchain/**') }}
+
+      - name: Build powerpc-xsdk-elf toolchain (first run only)
+        if: steps.cache-tc.outputs.cache-hit != 'true'
+        run: |
+          cd xsdk
+          PREFIX=/home/runner/xsdk-gcc WORK=/tmp/xsdk-gcc-work JOBS=$(nproc) bash tools/toolchain/build.sh
+          rm -rf /tmp/xsdk-gcc-work
+
+      - name: Build xsdk libraries (libxsdk.a for CMake probe + libxsdk_plugin.a)
+        run: |
+          cd xsdk
+          make -j$(nproc) TOOLCHAIN=/home/runner/xsdk-gcc/bin/powerpc-xsdk-elf- build/libxsdk.a build/libxsdk_plugin.a
+
+      - name: Build x360shot.xex
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${PWD}/xsdk/cmake/xsdk.cmake" \
+            -DXSDK_TOOLCHAIN=/home/runner/xsdk-gcc \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          /home/runner/xsdk-gcc/bin/powerpc-xsdk-elf-size -A -d build/x360shot.elf
+          end=$(/home/runner/xsdk-gcc/bin/powerpc-xsdk-elf-size -A -d build/x360shot.elf | awk '$1 ~ /^\./ && NF == 3 && $2 + $3 > end { end = $2 + $3 } END { print end }')
+          printf 'x360shot.elf ends at 0x%X (limit 0x91580000)\n' "$end"
+          test "$end" -lt $((0x91580000))
+          ls -lh build/x360shot.elf build/x360shot.xex
+          sha256sum build/x360shot.xex
+
+      - name: Upload x360shot.xex artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: x360shot-xex
+          path: |
+            build/x360shot.xex
+            build/x360shot.elf

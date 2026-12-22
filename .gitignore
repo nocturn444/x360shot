@@ -1,0 +1,4 @@
+build/
+xsdk/
+host_test
+*.log
