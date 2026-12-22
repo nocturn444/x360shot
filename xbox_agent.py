@@ -25,13 +25,14 @@ import json
 import os
 import re
 import secrets
+import shutil
 import struct
 import sys
 import time
 import urllib.parse
 from typing import Optional
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from x360shot_client import SmartShotClient
 
@@ -150,32 +151,23 @@ def _parse_kv_reply(reply: str) -> dict:
 
 
 def _image_diff(path_a: str, path_b: str, diff_thresh: int = 12) -> dict:
-    """Fast pure-Pillow diff metrics between two identically sized PNGs."""
+    """Fast C-backed Pillow diff metrics between two identically sized PNGs."""
     with Image.open(path_a) as ia, Image.open(path_b) as ib:
         ra = ia.convert("RGB")
         rb = ib.convert("RGB")
         if ra.size != rb.size:
             raise ValueError(f"Image sizes differ: {ra.size} vs {rb.size}")
         w, h = ra.size
-        ba = ra.tobytes()
-        bb = rb.tobytes()
+        diff_img = ImageChops.difference(ra, rb)
+    r, g, b = diff_img.split()
+    max_ch = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    hr, hg, hb = r.histogram(), g.histogram(), b.histogram()
+    hm = max_ch.histogram()
     n_px = w * h
-    sum_abs = 0
-    changed_px = 0
-    min_x, min_y, max_x, max_y = w, h, -1, -1
-    for idx in range(n_px):
-        o = idx * 3
-        d = max(abs(ba[o] - bb[o]), abs(ba[o + 1] - bb[o + 1]), abs(ba[o + 2] - bb[o + 2]))
-        sum_abs += abs(ba[o] - bb[o]) + abs(ba[o + 1] - bb[o + 1]) + abs(ba[o + 2] - bb[o + 2])
-        if d > diff_thresh:
-            changed_px += 1
-            x = idx % w
-            y = idx // w
-            if x < min_x: min_x = x
-            if x > max_x: max_x = x
-            if y < min_y: min_y = y
-            if y > max_y: max_y = y
-    bbox = [min_x, min_y, max_x + 1, max_y + 1] if max_x >= 0 else None
+    sum_abs = sum(i * (hr[i] + hg[i] + hb[i]) for i in range(256))
+    changed_px = sum(hm[diff_thresh + 1:])
+    bbox_t = max_ch.point([0] * (diff_thresh + 1) + [255] * (255 - diff_thresh)).getbbox() if changed_px else None
+    bbox = list(bbox_t) if bbox_t is not None else None
     return {
         "mae": round(sum_abs / (n_px * 3), 3),
         "pct_changed": round((changed_px * 100.0) / n_px, 2),
@@ -331,6 +323,20 @@ class XboxAgent:
     def __init__(self, bridge: BridgeClient):
         self.bridge = bridge
         self.shots = SmartShotClient(bridge)
+        self._slot_poll_ok: set[str] = set()
+        self._last_frame_path: Optional[str] = None
+        self._last_frame_roi: Optional[tuple[int, int, int, int]] = None
+        self._last_frame_ts: float = 0.0
+
+    def _clear_frame_cache(self):
+        self._last_frame_path = None
+        self._last_frame_roi = None
+        self._last_frame_ts = 0.0
+
+    def _record_frame_cache(self, path: str, roi: Optional[tuple[int, int, int, int]]):
+        self._last_frame_path = os.path.abspath(path)
+        self._last_frame_roi = roi
+        self._last_frame_ts = time.monotonic()
 
     @classmethod
     def from_env_or_files(
@@ -426,18 +432,24 @@ class XboxAgent:
         p = xex_path.strip().replace("/", "\\")
         res = self.bridge.xbdm(f'magicboot title="{p}"')
         self.shots.reset_auto()
+        self._slot_poll_ok.clear()
+        self._clear_frame_cache()
         return res
 
     # --- Screenshot helpers ---
 
     def nav(self, out_path: str, codec: str = "rle") -> dict:
-        return self.shots.nav(out_path, codec=codec)
+        meta = self.shots.nav(out_path, codec=codec)
+        self._record_frame_cache(out_path, None)
+        return meta
 
     def std(self, out_path: str, codec: str = "rle") -> dict:
         return self.shots.std(out_path, codec=codec)
 
     def crop(self, out_path: str, x: int, y: int, w: int, h: int, fmt: str = "bgr888") -> dict:
-        return self.shots.crop(out_path, x, y, w, h, fmt=fmt)
+        meta = self.shots.crop(out_path, x, y, w, h, fmt=fmt)
+        self._record_frame_cache(out_path, (x, y, w, h))
+        return meta
 
     def hd(self, out_path: str, mode: str = "auto", codec: str = "rle", accel: int = 1, skip_if_unchanged: bool = True) -> dict:
         return self.shots.hd(out_path, mode=mode, codec=codec, accel=accel, skip_if_unchanged=skip_if_unchanged)
@@ -462,6 +474,7 @@ class XboxAgent:
             wait_ms = 200 if is_dash else 400
         btn_list = [buttons] if isinstance(buttons, str) else list(buttons)
         step = {"buttons": btn_list, "hold_ms": int(hold_ms), "wait_ms": int(wait_ms)}
+        self._clear_frame_cache()
         return self.bridge.seq([step], addr=addr, auto_neutral=True)
 
     def press_and_confirm(
@@ -476,10 +489,27 @@ class XboxAgent:
         diff_thresh: int = 12,
         min_changed_pct: float = 1.0,
         check_baseline: bool = False,
+        reuse_last: bool = True,
+        max_reuse_age_s: float = 15.0,
+        verify_poll: str = "auto",
     ) -> dict:
-        """Press button(s) and verify whether the game polled the pad and the screen changed."""
+        """Press button(s) and verify whether the game polled the pad and the screen changed.
+
+        Fast path (defaults):
+          - reuse_last=True reuses the previous nav/crop frame (matching roi and within max_reuse_age_s)
+            instead of fetching a redundant 'before' frame (~380 ms saved per move).
+          - verify_poll='auto' checks STATE before/after only until slot polling (pkt_delta > 0) is
+            confirmed once for this title; re-checks automatically after launch() or any failed confirm
+            (~520 ms saved per move). Pass verify_poll='always' or 'never' to override.
+        """
+        if verify_poll not in ("auto", "always", "never"):
+            raise ValueError(f"verify_poll must be 'auto', 'always', or 'never' (got {verify_poll!r})")
         addr = resolve_target_addr(target)
         slot_key = "slot0" if addr == SLOT0_ADDR else ("slot1" if addr == SLOT1_ADDR else None)
+        do_poll = (
+            verify_poll == "always"
+            or (verify_poll == "auto" and slot_key is not None and slot_key not in self._slot_poll_ok)
+        )
 
         def grab(path: str):
             if roi is not None:
@@ -487,8 +517,35 @@ class XboxAgent:
                 return self.crop(path, x, y, w, h, fmt="bgr888")
             return self.nav(path)
 
-        st_before = self.state()
-        meta_before = grab(before_path)
+        t_state = 0.0
+        st_before = None
+        if do_poll:
+            ts0 = time.monotonic()
+            st_before = self.state()
+            t_state += (time.monotonic() - ts0) * 1000.0
+
+        reused_before = False
+        before_source = before_path
+        before_ms = 0.0
+        can_reuse = (
+            reuse_last
+            and self._last_frame_path is not None
+            and self._last_frame_roi == roi
+            and (time.monotonic() - self._last_frame_ts) <= max_reuse_age_s
+            and os.path.exists(self._last_frame_path)
+        )
+        if can_reuse:
+            reused_before = True
+            before_source = self._last_frame_path
+            abs_before = os.path.abspath(before_path)
+            if abs_before != self._last_frame_path:
+                tb0 = time.monotonic()
+                shutil.copyfile(self._last_frame_path, before_path)
+                before_ms = round((time.monotonic() - tb0) * 1000.0, 1)
+        else:
+            meta_before = grab(before_path)
+            before_ms = meta_before["total_ms"]
+
         baseline = None
         if check_baseline:
             base_path = before_path + ".base.png"
@@ -500,19 +557,34 @@ class XboxAgent:
             except OSError:
                 pass
 
-        seq_res = self.press(buttons, target=addr, hold_ms=hold_ms, wait_ms=wait_ms)
-        meta_after = grab(after_path)
-        st_after = self.state()
+        try:
+            seq_res = self.press(buttons, target=addr, hold_ms=hold_ms, wait_ms=wait_ms)
+            meta_after = grab(after_path)
+        except Exception:
+            self._clear_frame_cache()
+            raise
 
+        st_after = None
+        if do_poll:
+            ts1 = time.monotonic()
+            st_after = self.state()
+            t_state += (time.monotonic() - ts1) * 1000.0
+
+        td0 = time.monotonic()
         diff = _image_diff(before_path, after_path, diff_thresh=diff_thresh)
+        diff_ms = round((time.monotonic() - td0) * 1000.0, 1)
+
         pkt_delta = None
         warning = None
-        if slot_key and slot_key in st_before and slot_key in st_after:
+        if do_poll and slot_key and st_before and st_after and slot_key in st_before and slot_key in st_after:
             p0 = st_before[slot_key].get("packet_number")
             p1 = st_after[slot_key].get("packet_number")
             if p0 is not None and p1 is not None:
                 pkt_delta = p1 - p0
-                if pkt_delta == 0:
+                if pkt_delta > 0:
+                    self._slot_poll_ok.add(slot_key)
+                else:
+                    self._slot_poll_ok.discard(slot_key)
                     warning = (
                         f"{slot_key} packet_number did not advance (pkt_delta=0): "
                         "either a physical controller is overriding this userIndex, wrong slot, or game paused."
@@ -522,24 +594,33 @@ class XboxAgent:
         if baseline is not None:
             eff_min_pct = max(min_changed_pct, baseline["pct_changed"] * 2.0 + 0.5)
         confirmed = diff["pct_changed"] >= eff_min_pct
-        if not confirmed and warning is None:
-            warning = (
-                f"Screen barely changed ({diff['pct_changed']}% < {eff_min_pct:.1f}%): "
-                "input may have been dropped, or button glyph differs (e.g. X instead of A)."
-            )
+        if not confirmed:
+            if slot_key:
+                self._slot_poll_ok.discard(slot_key)
+            if warning is None:
+                warning = (
+                    f"Screen barely changed ({diff['pct_changed']}% < {eff_min_pct:.1f}%): "
+                    "input may have been dropped, or button glyph differs (e.g. X instead of A)."
+                )
 
         return {
             "confirmed": confirmed,
             "target": target,
             "addr": addr,
+            "reused_before": reused_before,
+            "before_source": before_source,
+            "poll_checked": do_poll,
             "pkt_delta": pkt_delta,
             "diff": diff,
             "baseline": baseline,
             "effective_min_pct": round(eff_min_pct, 2),
             "warning": warning,
             "seq": seq_res,
-            "before_ms": meta_before["total_ms"],
+            "before_ms": before_ms,
             "after_ms": meta_after["total_ms"],
+            "state_ms": round(t_state, 1),
+            "diff_ms": diff_ms,
+            "verify_overhead_ms": round(before_ms + meta_after["total_ms"] + t_state + diff_ms, 1),
         }
 
 
@@ -581,6 +662,8 @@ def _main(argv=None):
     ppc.add_argument("--hold-ms", type=int, default=None)
     ppc.add_argument("--wait-ms", type=int, default=None)
     ppc.add_argument("--baseline", action="store_true")
+    ppc.add_argument("--no-reuse", action="store_true")
+    ppc.add_argument("--verify-poll", default="auto", choices=("auto", "always", "never"))
 
     args = p.parse_args(argv)
     xb = XboxAgent.from_env_or_files(url=args.url, url_file=args.url_file, token_file=args.token_file)
@@ -607,6 +690,8 @@ def _main(argv=None):
                 btns, args.before, args.after,
                 target=args.target, hold_ms=args.hold_ms, wait_ms=args.wait_ms,
                 check_baseline=args.baseline,
+                reuse_last=(not args.no_reuse),
+                verify_poll=args.verify_poll,
             )
         else:
             raise ValueError(args.cmd)
