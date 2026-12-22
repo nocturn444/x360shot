@@ -427,10 +427,19 @@ class XboxAgent:
     def ls(self, path: str = "USB0:\\") -> list:
         return self.bridge.ls(path)
 
-    def launch(self, xex_path: str) -> dict:
-        """Hot-launch an .xex via xbdm magicboot (does NOT cold reboot)."""
+    def launch(self, xex_path: str, directory: Optional[str] = None) -> dict:
+        """Hot-launch an .xex via xbdm magicboot (does NOT cold reboot).
+
+        Always passes directory="..." (derived from xex_path when omitted) so games
+        that load shaders/assets from game:\\ mount their own folder instead of the drive root.
+        """
         p = xex_path.strip().replace("/", "\\")
-        res = self.bridge.xbdm(f'magicboot title="{p}"')
+        if p.upper().startswith("USB0:\\"):
+            p = "\\Device\\Mass0\\" + p[6:]
+        elif p.upper().startswith("USB1:\\"):
+            p = "\\Device\\Mass1\\" + p[6:]
+        d = directory.strip().replace("/", "\\") if directory else p.rsplit("\\", 1)[0]
+        res = self.bridge.xbdm(f'magicboot title="{p}" directory="{d}"')
         self.shots.reset_auto()
         self._slot_poll_ok.clear()
         self._clear_frame_cache()
