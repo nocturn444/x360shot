@@ -1,51 +1,69 @@
 # x360shot
 
-Resident Xbox 360 system plugin (`.xex`, currently **v4d**) built with [`xenosworks/xsdk`](https://github.com/xenosworks/xsdk) via GitHub Actions, plus the host-side Python agent client (`xbox_agent.py`), decoder (`x360shot_client.py`), and Termux HTTPS bridge (`bridge/xbox_bridge_v5.py`).
+Resident Xbox 360 system plugin (`.xex`, **v5**) built with [`xenosworks/xsdk`](https://github.com/xenosworks/xsdk) via GitHub Actions, plus the host-side Python agent stack (`xbox_agent.py`, `xbox_daemon.py`, `perception.py`, `x360shot_client.py`) and Termux HTTPS bridge (`bridge/xbox_bridge_v6.py`, backwards-compatible with `v4`/`v5`).
 
-## Quick Start (`xbox_agent.py`)
+## Fast Agent Loop (Layer 1 + Layer 2)
 
 Requires Python 3 + `Pillow` (and `gcc` on first import if `libx360shot_dec.so` is missing — `x360shot_client.py` auto-compiles it from `x360shot_dec.c`).
 
+When `--url-file` / `XBOX_URL_FILE` (or `--sock` / `XBOX_DAEMON_SOCK`) is passed, **`xbox_agent.py` automatically spawns and talks to a warm local Unix-socket daemon (`xbox_daemon.py`)**, keeping TLS keep-alive, `TileSessionCache` (85–95% tile reuse), the adaptive `tile <-> full` selector, the last `1280×720` frame in RAM (for 0 ms local crops), and anti-loop history hot across turns.
+
+```bash
+export XBOX_URL_FILE=/path/to/xbox_bridge_url
+export XBOX_TOKEN_FILE=/path/to/xbox_session_token
+
+# 1) Observe (warm HD tile -> crisp 768x460 Lanczos PNG with top status bar + A..H x 1..5 grid)
+python3 xbox_agent.py look frame.png
+
+# 2) Single-RTT macro action + LAN anti-fade settle + anti-loop VLM PNG
+python3 xbox_agent.py act "down*3,a" frame.png --target aurora
+python3 xbox_agent.py act "rb+right,a" frame.png --target game
+
+# 3) Layer 2 LAN pilot (closed-loop at 10-20 Hz in LAN, 0 ms Cloudflare during motion)
+python3 xbox_agent.py walk right frame.png --stop wall,room_change --max-ms 2500
+python3 xbox_agent.py tap_until down frame.png --target aurora --max-taps 8
+python3 xbox_agent.py wait_settled frame.png --max-ms 4000
+
+# 4) 0-ms local 1:1 crop from cached 1280x720 frame (by grid cell/range or x,y,w,h)
+python3 xbox_agent.py zoom price.png C2:E3
+python3 xbox_agent.py zoom price.png 640,220,320,240
+```
+
+Python API:
 ```python
 from xbox_agent import XboxAgent
 
-xb = XboxAgent.from_env_or_files(
-    url="https://<tunnel>.trycloudflare.com",
-    token_file="/path/to/xbox_session_token",  # chmod 600; never print/paste
-)
-print(xb.health())                                # unauthenticated GET /health
-print(xb.ensure_x360shot())                       # checks PING, loads plugin if needed
-print(xb.state())                                 # RAM regs + slot0/slot1 packet counters
-print(xb.hd("screen.png"))                        # auto-switches tile <-> full
-print(xb.crop("price.png", 640, 220, 320, 240))   # 1:1 lossless ROI (fastest exact text)
-print(xb.ls("USB0:\\"))                           # uses /ls on v5, dirlist fallback on v4
-print(xb.press_and_confirm("x", "b.png", "a.png", target="game"))
+xb = XboxAgent.from_env_or_files(url_file=".../xbox_bridge_url", token_file=".../xbox_session_token")
+print(xb.look("frame.png"))
+print(xb.act("down*2,a", "frame.png", target="game"))
+print(xb.walk("right", "frame.png", stop_on=("wall", "room_change"), max_ms=2500))
+print(xb.crop_local("price.png", "C2:E3"))  # 0 ms network
 ```
 
-CLI:
-```bash
-XBOX_BRIDGE_URL=https://... XBOX_TOKEN_FILE=/path/to/tok python3 xbox_agent.py state
-python3 xbox_agent.py hd screen.png --mode auto
-python3 xbox_agent.py crop price.png 640 220 320 240
-python3 xbox_agent.py press_confirm x before.png after.png --target game
-```
+Classic commands remain 100% supported: `health`, `ensure`, `state`, `temps`, `title`, `fps`, `ls`, `launch`, `nav`, `std`, `hd`, `lossless`, `crop`, `press`, `press_confirm`. Pass `--no-daemon` to bypass the warm local daemon.
 
-## Termux Bridge API (`v4` & `v5`)
+## Architecture (v5 Plugin + v6 Bridge + Warm Daemon)
 
-- `GET /health` (**unauthenticated**): returns `{ok, version, paired, features, setmem_restricted}`.
-- `POST /pair` (**unauthenticated**, blocked once paired): `{"code": "1234", "token_hash": "<sha256 hex>"}`. User types `s` + Enter in Termux.
-- **All other endpoints require:** `Authorization: Bearer <raw_token>`.
-- `GET /ls?path=USB0:\` (**v5**): directory listing without backslash double-escaping.
-- `GET /xshot_cmd?cmd=...`: `PING`, `INFO`, `STATE`, `FPS <ms>`, `PROF`, `BENCH`, `RESET`, `UNLOAD`.
-- `GET /xshot?cmd=SHOT ...`: binary `X3S1` stream from TCP port `731`.
-- `POST /xbdm`: `{"cmd": "...", "raw_mode": "getfile|screenshot", "data_b64": "..."}`. On **v5**, `setmem` is restricted to `WirelessInput360` slots (`0x81c22210..0x81c2224c`) unless `ALLOW_ANY_SETMEM=1`.
-- `POST /press` (**v5**): `{"press": "x", "target": "game", "hold_ms": 300, "wait_ms": 400}`.
-- `POST /seq`: `{"addr": "0x81c22224", "auto_neutral": true, "steps": [...]}`
-  - Allowed step forms:
-    - `{"cmd": "<xbdm cmd>", "wait_ms": 0}`
-    - `{"sleep_ms": 400}`
-    - `{"btn": "a", "hold_ms": 300, "wait_ms": 400}` (or `"press"`, `"buttons": ["rb", "right"]`, `"lx"/"ly"/"rx"/"ry"`, `"lt"/"rt"`, `"hex"`, `"neutral": true`)
-  - **v5** rejects unknown keys (e.g. `{"sleep": 400}`, `{"op": "zzz"}`) and unknown button names with HTTP `400`. `xbox_agent.py` validates strictly client-side too (protecting v4).
+### 1. `x360shot.xex` v5 (TCP port `731`)
+100% backwards-compatible with `v4d`. Adds:
+- **`PRESS <slot:0..3> <hex22> <min_pkts> <max_ms> <wait_ms>`**: writes the 11-byte `WirelessInput360` report directly to RAM, waits until `packetNumber` advances by `min_pkts` (e.g. ~70–100 ms in 30 FPS games instead of blind 300 ms holds), restores neutral, waits `wait_ms`, and returns `dpkt`/`hold_ms`/`flips`.
+- **`SETINPUT <slot:0..3> <hex22>`**: `<1 ms` LAN controller write strictly restricted to `WirelessInput360` slots `0..3` (`0x81C22210..0x81C2224C`).
+- **`TILEHASH [reset]`**: zero-pixel ~34 ms frontbuffer probe returning `changed`, `pct_x10`, `luma` (black/fade detector), 64-bit `hash`, and `bbox` in an isolated hash table (does not disturb `SHOT tile` cache).
+
+### 2. Termux Bridge v6 (`bridge/xbox_bridge_v6.py`)
+100% stdlib Python (zero Termux dependencies), backwards-compatible with `v4`/`v5` endpoints and works with both `x360shot v4d` and `v5`:
+- **Persistent TCP pool to `:731`** (eliminates TCP reconnect + accept-loop latency).
+- **`POST /act`** (single-RTT compound turn): `STATE(before)` + steps (`PRESS_SYNC` on v5 or `/seq` on v4d) + LAN anti-black settle + `STATE(after)` + `X3S1` screenshot (`X-Act-Meta` JSON header).
+- **`POST /pilot`** (LAN closed-loop controller at ~10–20 Hz):
+  - `hold_until`: holds button/stick until `wall`/`still`, `room_change`/black fade, `any_change`, or `max_ms`, always releasing to neutral on exit. Uses `TILEHASH` on v5 or a tiny `160×90` `gray4` raw probe on v4d.
+  - `tap_until`: repeats taps until `no_change` (end of menu) or `big_change` (screen transition).
+  - `wait_settled`: waits in LAN until black fades / animations settle.
+- Classic endpoints preserved: `GET /health`, `POST /pair`, `GET /ls`, `GET /xshot_cmd`, `GET /xshot`, `POST /xbdm`, `POST /press`, `POST /seq`.
+
+### 3. Host Perception & Warm Daemon (`perception.py` + `xbox_daemon.py`)
+- **Single-tile VLM output (`768×460`):** Lanczos downscale to `768×432` + non-occluding 28 px top telemetry bar (`T04 | walk(right) | diff=1.1% | stop=wall | [STUCK]` / `[LOOP=T02]`) + subtle `A..H × 1..5` coordinate grid + changed-region bounding box.
+- **Automatic loop & stuck detection:** 64-bit perceptual `dHash` across recent turns flags return-to-previous-screen loops (`LOOP=Txx`) and stalled actions (`STUCK`) both in JSON `advice` and on the top bar.
+- **0-ms local `zoom`:** 1:1 pixel crops directly from the daemon's cached `1280×720` frame.
 
 ## WirelessInput360 Controller Map (Verified from `main.cpp`)
 
@@ -62,22 +80,15 @@ python3 xbox_agent.py press_confirm x before.png after.png --target game
 | `10` | `vendor_defined` (`0x00`) |
 
 - **Slots:** `slot0 = 0x81c22210` (`userIndex=1`, **Aurora / dashboard**); `slot1 = 0x81c22224` (`userIndex=0`, **Player 1 in games**).
-- **Hold timings:** `120 ms` works in Aurora (60 FPS); use **`hold_ms >= 300`, `wait_ms >= 400`** in games like Balatro (30 FPS).
-- Virtual input only injects when no physical controller is connected on that `userIndex`. Always verify the on-screen button glyph before pressing (e.g., Balatro uses `A` on Play and `X` on Continue).
 
-## Screenshot Profiles (`x360shot.xex` v4d, TCP port `731`)
+## Testing & Build
 
-| Use Case | Command / Method | Notes |
-| --- | --- | --- |
-| Coarse nav (`320×180`) | `SHOT full rgb332 4 rle 1` / `xb.nav()` | ~`0.34–0.5 s`, ~`20 KB`. Never trust small digits/prices. |
-| Mid-res (`640×360`) | `SHOT full rgb565 2 rle 1` / `xb.std()` | ~`0.6–0.8 s`. Confirm numbers with `crop` (`217648` vs `217848`!). |
-| 1:1 lossless ROI | `SHOT crop x y w h bgr888 1` / `xb.crop()` | ~`0.36–0.59 s`, `∞ dB`, exact text & prices. |
-| HD static/UI (`tile`) | `SHOT tile rgb565 rle 1 1 1 <fid> <dgen>` | Reuses up to `90%` of tiles in Aurora (`~0.7 s`, `~158 KB`). |
-| HD animated/CRT (`full`) | `SHOT full rgb565 1 rle 1` | Faster when `tile` reuse is `<10%` (`~1.2–1.45 s` vs `1.8–1.9 s`). |
-| HD auto (`xb.hd()`) | `mode="auto"` (default) | Switches `tile -> full` if reuse `<10%`; re-probes every 8 shots. |
-| Lossless `1280×720` | `xb.lossless()` | `bgr888`, `tile` RLE/LZ4 or `full` (`∞ dB`). |
+```bash
+# Run end-to-end tests (v5 & v4d plugins, bridge v6 /act & /pilot, warm daemon, v5 fallback)
+python3 tests/test_stack.py
 
-- **Tearing note:** reading the Xenos frontbuffer takes ~`34 ms` (plus streaming), so fast animations/intros can show horizontal bands. Read text on idle/menu frames.
-- **Hot-launch games (no cold reboot):** `magicboot title="USB0:\Love360\default.xex"` (`xb.launch(...)`).
-- **Build note:** `x360shot.xex` is compiled via GitHub Actions with `xenosworks/xsdk` (base `0x91480000`, pure integer freestanding C). Client-only commits include `[skip ci]`.
-- **Host decoder manual build (optional):** `gcc -O2 -shared -fPIC -o libx360shot_dec.so x360shot_dec.c`.
+# Optional manual build of host C decoder
+gcc -O2 -shared -fPIC -o libx360shot_dec.so x360shot_dec.c
+```
+
+- `x360shot.xex` is compiled via GitHub Actions with `xenosworks/xsdk` (base `0x91480000`, pure integer freestanding C, limit `< 0x91580000`). Client/doc-only commits can include `[skip ci]`.
