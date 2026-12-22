@@ -76,7 +76,7 @@ def _decompress_block(tag_char: str, raw_len: int, blk: bytes, tmp_buf) -> tuple
     return tmp_buf.raw[:got], tmp_buf
 
 
-def decode_x3s_stream(data: bytes, out_path: str, png_compress: int = 1, cache: TileSessionCache = None):
+def decode_x3s_stream(data: bytes, out_path: str, png_compress: int = 1, cache: TileSessionCache = None, skip_if_unchanged: bool = False):
     if len(data) < 28 or data[:4] != MAGIC:
         raise ValueError(f"Bad X3S1 header (len={len(data)}, magic={data[:4]!r})")
     status, fmt, out_w, out_h, comp, flags, raw_bytes, wire_bytes, hdr_us = struct.unpack(">HHHHHHIII", data[4:28])
@@ -213,6 +213,7 @@ def decode_x3s_stream(data: bytes, out_path: str, png_compress: int = 1, cache: 
             mode_info = {
                 "mode": "tile", "codec": codec_id, "fid": fid, "dgen": dgen,
                 "skip": skip_cnt, "ref": ref_cnt, "new": new_cnt, "reset": dict_reset,
+                "unchanged": (new_cnt == 0 and ref_cnt == 0 and not dict_reset),
             }
         else:
             rgb = ctypes.create_string_buffer(out_w * out_h * 3)
@@ -220,7 +221,6 @@ def decode_x3s_stream(data: bytes, out_path: str, png_compress: int = 1, cache: 
                 # Decode per-strip planar YCbCr 4:2:0 (for 1280x720, strips are 32 rows then 16 rows)
                 if len(strip_out) != raw_bytes:
                     raise ValueError(f"YUV420 length mismatch: {len(strip_out)}/{raw_bytes}")
-                # Re-parse strip boundaries by re-walking YUV strips cleanly
                 sp = 0
                 oy = 0
                 rbytes_avg = (out_w * 3) >> 1
@@ -237,7 +237,27 @@ def decode_x3s_stream(data: bytes, out_path: str, png_compress: int = 1, cache: 
                 if len(strip_out) != raw_bytes:
                     raise ValueError(f"Strip length mismatch: {len(strip_out)}/{raw_bytes}")
                 _lib.x3s_to_rgb(bytes(strip_out), rgb, out_w, out_h, fmt)
-            mode_info = {"mode": "full_ext", "tags": "".join(sorted(set(seen_tags)))}
+            mode_info = {"mode": "full_ext", "tags": "".join(sorted(set(seen_tags))), "unchanged": False}
+
+    toks = estimate_image_tokens(out_w, out_h)
+    unchanged = bool(mode_info.get("unchanged", False))
+    if skip_if_unchanged and unchanged:
+        meta = {
+            "fmt": FMT_NAMES.get(fmt, str(fmt)),
+            "w": out_w,
+            "h": out_h,
+            "comp": "ext" if ext_mode else ("lz4" if comp == 1 else "raw"),
+            "flags": flags,
+            "raw_bytes": raw_bytes,
+            "wire_bytes": len(data),
+            "cap_us": cap_us,
+            "png_bytes": 0,
+            "out_path": out_path,
+            "send_to_ai": False,
+            "tokens_est": {"gemini_768": 0, "gemini_grid": 0, "claude_28": 0, "openai_32": 0},
+        }
+        meta.update(mode_info)
+        return meta
 
     img = Image.frombuffer("RGB", (out_w, out_h), rgb, "raw", "RGB", 0, 1)
     img.save(out_path, format="PNG", compress_level=png_compress)
@@ -252,6 +272,90 @@ def decode_x3s_stream(data: bytes, out_path: str, png_compress: int = 1, cache: 
         "cap_us": cap_us,
         "png_bytes": os.path.getsize(out_path),
         "out_path": out_path,
+        "send_to_ai": True,
+        "tokens_est": toks,
     }
     meta.update(mode_info)
     return meta
+
+
+def estimate_image_tokens(w: int, h: int) -> dict:
+    """Estimate multimodal input tokens across common vision tokenization schemes."""
+    import math
+    claude_28 = math.ceil(w / 28) * math.ceil(h / 28)
+    openai_32 = round(math.ceil(w / 32) * math.ceil(h / 32) * 1.2)
+    if w <= 384 and h <= 384:
+        gem_768 = 258
+        gem_grid = 258
+    else:
+        gem_768 = math.ceil(w / 768) * math.ceil(h / 768) * 258
+        crop_unit = max(256, min(768, int(min(w, h) // 1.5)))
+        gem_grid = math.ceil(w / crop_unit) * math.ceil(h / crop_unit) * 258
+    return {
+        "gemini_768": gem_768,
+        "gemini_grid": gem_grid,
+        "claude_28": claude_28,
+        "openai_32": openai_32,
+    }
+
+
+class SmartShotClient:
+    """Token- & FPS-aware capture helper wrapping BridgeClient (keep-alive HTTPS -> Termux bridge v4)."""
+    def __init__(self, bridge_cli):
+        self.cli = bridge_cli
+        self.cache = TileSessionCache()
+
+    def _xshot(self, cmd: str, out_path: str, use_cache: bool = False, skip_if_unchanged: bool = True):
+        qs = urllib.parse.urlencode({"cmd": cmd})
+        t0 = time.monotonic()
+        st, _, body = self.cli._request("GET", f"/xshot?{qs}")
+        t1 = time.monotonic()
+        if st != 200:
+            raise RuntimeError(f"/xshot HTTP {st}: {body[:200]}")
+        meta = decode_x3s_stream(
+            body, out_path,
+            cache=(self.cache if use_cache else None),
+            skip_if_unchanged=skip_if_unchanged,
+        )
+        t2 = time.monotonic()
+        meta["http_ms"] = round((t1 - t0) * 1000.0, 1)
+        meta["dec_ms"] = round((t2 - t1) * 1000.0, 1)
+        meta["total_ms"] = round((t2 - t0) * 1000.0, 1)
+        return meta
+
+    def state(self) -> dict:
+        import json as _json
+        t0 = time.monotonic()
+        st, _, body = self.cli._request("GET", "/xshot_cmd?cmd=STATE")
+        dt = round((time.monotonic() - t0) * 1000.0, 1)
+        if st != 200:
+            raise RuntimeError(f"STATE HTTP {st}: {body[:200]}")
+        rep = _json.loads(body).get("reply", "")
+        return {
+            "reply": rep,
+            "http_ms": dt,
+            "total_ms": dt,
+            "wire_bytes": len(rep),
+            "tokens_est": {"gemini_768": 50, "gemini_grid": 50, "claude_28": 50, "openai_32": 50},
+        }
+
+    def nav(self, out_path: str, codec: str = "rle"):
+        return self._xshot(f"SHOT full rgb332 4 {codec} 1", out_path, use_cache=False, skip_if_unchanged=False)
+
+    def std(self, out_path: str, codec: str = "rle"):
+        return self._xshot(f"SHOT full rgb565 2 {codec} 1", out_path, use_cache=False, skip_if_unchanged=False)
+
+    def crop(self, out_path: str, x: int, y: int, w: int, h: int, fmt: str = "bgr888"):
+        return self._xshot(f"SHOT crop {x} {y} {w} {h} {fmt} 1", out_path, use_cache=False, skip_if_unchanged=False)
+
+    def hd(self, out_path: str, mode: str = "tile", codec: str = "rle", accel: int = 1, skip_if_unchanged: bool = True):
+        if mode == "tile":
+            cmd = f"SHOT tile rgb565 {codec} {accel} 1 1 {self.cache.frame_id} {self.cache.dict_gen}"
+            return self._xshot(cmd, out_path, use_cache=True, skip_if_unchanged=skip_if_unchanged)
+        return self._xshot(f"SHOT full rgb565 1 {codec} {accel}", out_path, use_cache=False, skip_if_unchanged=False)
+
+    def lossless(self, out_path: str, mode: str = "tile", codec: str = "lz4", accel: int = 3, skip_if_unchanged: bool = True):
+        if mode == "tile":
+            cmd = f"SHOT tile bgr888 {codec} {accel} 1 1 {self.cache.frame_id} {self.cache.dict_gen}"
+            return self._xshot(cmd, out_path, use_cache=True, skip_if_unchanged=skip_if_unchanged)
+        return self._xshot(f"SHOT full bgr888 1 {codec} {accel}", out_path, use_cache=False, skip_if_unchanged=False)
