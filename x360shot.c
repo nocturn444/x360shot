@@ -33,6 +33,7 @@
 #define IPPROTO_TCP          6
 #define SOL_SOCKET           0xFFFF
 #define SO_REUSEADDR         0x0004
+#define SO_SNDBUF            0x1001
 #define SO_MARKINSECURE      0x5801
 #define IPPROTO_TCP_LVL      6
 #define TCP_NODELAY_OPT      0x0001
@@ -1216,7 +1217,7 @@ static bool handle_shot_tile(int32_t sock, uint16_t fmt, uint16_t codec, uint32_
 			if (dict_active) g_dict_hash[slot] = h;
 			cnt_new++;
 
-			if (batch_len + max_tile_bytes > STRIP_RAW_MAX) {
+			if (batch_len + max_tile_bytes >= STRIP_RAW_MAX) {
 				if (!send_comp_block(sock, fmt, codec, accel, g_strip_raw, batch_len, true, true,
 				                     &acc_comp_tb, &acc_send_tb, &wire_total))
 					return false;
@@ -1413,7 +1414,9 @@ static bool handle_info(int32_t sock)
 static bool handle_client(int32_t sock, bool *want_unload)
 {
 	const uint32_t one = 1u;
+	const uint32_t sndbuf = 65536u;
 	(void)NetDll_setsockopt(XNCALLER_SYSAPP, sock, IPPROTO_TCP_LVL, TCP_NODELAY_OPT, &one, sizeof(one));
+	(void)NetDll_setsockopt(XNCALLER_SYSAPP, sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 	uint32_t zero = 0u;
 	(void)NetDll_ioctlsocket(XNCALLER_SYSAPP, sock, FIONBIO_CMD, &zero);
 
