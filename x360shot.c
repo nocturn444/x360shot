@@ -445,10 +445,10 @@ static void probe_frontbuffer(fb_probe_t *p)
 		p->va_a0_ok = range_valid(va_a0, p->fb_size) ? 1u : 0u;
 		p->va_c0_ok = range_valid(va_c0, p->fb_size) ? 1u : 0u;
 		p->va_e0_ok = range_valid(va_e0, p->fb_size) ? 1u : 0u;
-		if (p->va_a0_ok) {
-			p->va = va_a0; p->cached = 1u; p->ok = true;
-		} else if (p->va_c0_ok) {
+		if (p->va_c0_ok) {
 			p->va = va_c0; p->cached = 0u; p->ok = true;
+		} else if (p->va_a0_ok) {
+			p->va = va_a0; p->cached = 1u; p->ok = true;
 		} else if (p->va_e0_ok && phys >= 0x1000u) {
 			p->va = va_e0 - 0x1000u; p->cached = 0u; p->ok = true;
 		}
@@ -1443,10 +1443,20 @@ static bool handle_bench(int32_t sock)
 	uint32_t rle_sz = rlet_compress_elem(g_strip_raw, enc_len, g_strip_comp, STRIP_RAW_MAX, 2u);
 	uint32_t rle_us = (read_tb_low() - tr0) / TICKS_PER_US;
 
+	uint32_t a0_us = 0u;
+	if (fb.va_a0_ok) {
+		const uint8_t *pa0 = (const uint8_t *)(uintptr_t)(0xA0000000u | (fb.d1_addr & 0x1FFFFFFFu));
+		uint32_t ta = read_tb_low();
+		for (uint32_t my = 0; my < 23u; my++)
+			for (uint32_t mx = 0; mx < 40u; mx++)
+				copy_tile_4k(pa0, mx, my, fb.macros_per_row);
+		a0_us = (read_tb_low() - ta) / TICKS_PER_US;
+	}
 	strbuf_t sb;
 	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
-	sb_str(&sb, "OK v=4 tiles_920_dcbt_us="); sb_u32(&sb, tiles_us);
+	sb_str(&sb, "OK v=4d tiles_920_dcbt_us="); sb_u32(&sb, tiles_us);
 	sb_str(&sb, " tiles_920_hash_us="); sb_u32(&sb, hash_us);
+	sb_str(&sb, " a0_us="); sb_u32(&sb, a0_us);
 	sb_str(&sb, " hash_lo="); sb_hex32(&sb, (uint32_t)sink);
 	sb_str(&sb, " mb_raw="); sb_u32(&sb, enc_len);
 	sb_str(&sb, " mb_lz4_sz="); sb_u32(&sb, lz4_sz);
@@ -1463,11 +1473,14 @@ static bool handle_info(int32_t sock)
 	probe_frontbuffer(&fb);
 	strbuf_t sb;
 	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
-	sb_str(&sb, "OK v=4 d1_en="); sb_hex32(&sb, fb.d1_en);
+	sb_str(&sb, "OK v=4d d1_en="); sb_hex32(&sb, fb.d1_en);
 	sb_str(&sb, " d1_addr="); sb_hex32(&sb, fb.d1_addr);
 	sb_str(&sb, " d1_pitch="); sb_u32(&sb, fb.d1_pitch);
 	sb_str(&sb, " d1_xend="); sb_u32(&sb, fb.d1_xend);
 	sb_str(&sb, " d1_yend="); sb_u32(&sb, fb.d1_yend);
+	sb_str(&sb, " va_a0="); sb_u32(&sb, fb.va_a0_ok);
+	sb_str(&sb, " va_c0="); sb_u32(&sb, fb.va_c0_ok);
+	sb_str(&sb, " va_e0="); sb_u32(&sb, fb.va_e0_ok);
 	sb_str(&sb, " fb_va="); sb_hex32(&sb, fb.va);
 	sb_str(&sb, " fb_ok="); sb_u32(&sb, fb.ok ? 1u : 0u);
 	sb_str(&sb, " dict_slots="); sb_u32(&sb, DICT_SLOTS);
@@ -1491,7 +1504,7 @@ static bool handle_client(int32_t sock, bool *want_unload)
 		uint32_t nt = tokenize(g_req_buf, toks, 12u);
 		if (nt == 0) continue;
 		if (my_streq(toks[0], "PING")) {
-			static const char msg[] = "OK x360shot v4c\n";
+			static const char msg[] = "OK x360shot v4d\n";
 			if (!send_all(sock, (const uint8_t *)msg, sizeof(msg) - 1u)) break;
 		} else if (my_streq(toks[0], "INFO")) {
 			if (!handle_info(sock)) break;
