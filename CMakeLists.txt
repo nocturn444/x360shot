@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 project(x360shot LANGUAGES C)
 
 add_library(x360shot OBJECT x360shot.c)
-target_compile_options(x360shot PRIVATE -O2 -Wall -Wextra)
+target_compile_options(x360shot PRIVATE -O3 -Wall -Wextra)
 target_include_directories(x360shot PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # Safe base address on retail kernel 17559:

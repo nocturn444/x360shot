@@ -5,22 +5,22 @@
 #include "xsdk/kernel.h"
 #include "xsdk/plugin.h"
 #include "lz4_tiny.h"
+#include "rle_tiny.h"
 
 /*
- * x360shot v3: Resident Xbox 360 adaptive-quality screenshot server plugin.
+ * x360shot v4: Adaptive-quality Xbox 360 screenshot & codec benchmark plugin.
  *
- * Optimizations over v2:
- *   - Precomputed 2 KiB L1-resident LUT (g_tile_lut[32*32]) eliminates all per-pixel Xenos
- *     bit-swizzling math inside hot loops.
- *   - Branchless specialized inner loops per pixel format (RGB565 writes aligned uint16_t
- *     directly; BGR888 / RGB332 / GRAY8 / GRAY4 have zero format branches inside the loop).
- *   - dcbt prefetch hints in copy_tile_4k (64-bit ld sequential bursts over 0xC0000000 window).
- *   - Upgraded LZ4 compressor (lz4t_compress_accel) with 32-bit word hash/match scans,
- *     4-byte copies, and tuned accel=2 for hd/raw/crop (huge CPU savings, tiny size delta).
- *   - Defaults scale>=2 (std/nav/navg) to direct lwz reads (proven faster than full tile copy
- *     when skipping >=75% of pixels); keeps tiled ld+LUT for scale==1 (hd/raw/crop).
- *   - Adds PROF command returning exact per-stage microseconds of the last SHOT
- *     (mem_us, enc_us, lz4_us, send_us, total_us, wire_bytes).
+ * New in v4 (100% compatible with Termux bridge v4 — zero Termux edits needed!):
+ *   - LZ4 v4 with epoch-tagged hash table (eliminates clearing 8 KiB per 64 KiB strip).
+ *   - Element-aware PackBits RLE (rle8/rle16/rle24/rle32) via rle_tiny.h.
+ *   - YCbCr 4:2:0 format (FMT_YCBCR420 = 7, 1.5 B/px, BT.601 integer math).
+ *   - Dirty-tile delta (64-bit fused hash per 32x32 macro-tile, MAX_TILES=2048).
+ *   - Tile dictionary / "QR inverso" (2048-slot direct-mapped 64-bit hash cache;
+ *     deduplicates both intra-frame repeated blocks and moving/scrolling sprites!).
+ *   - Zero-image STATE command reading display regs & WirelessInput360 RAM in <1 ms.
+ *   - Extended SHOT full / SHOT tile commands wrapped cleanly inside X3S1 comp=1 blocks
+ *     so bridge v4 streams them verbatim.
+ *   - Compiled with -O3 and dcbt prefetch.
  */
 
 #define LISTEN_PORT          731u
@@ -49,24 +49,43 @@
 #define REG_D1GRPH_X_END     0x184Du
 #define REG_D1GRPH_Y_END     0x184Eu
 
+#define WI_SLOT0_ADDR        0x81C22210u
+#define WI_SLOT1_ADDR        0x81C22224u
+
 #define STRIP_RAW_MAX        65536u
-#define REQ_BUF_MAX          160u
+#define MAX_TILES            2048u
+#define DICT_SLOTS           2048u /* 11-bit direct-mapped */
+#define TILE_OPS_MAX         4608u
+#define REQ_BUF_MAX          192u
 #define RESP_TEXT_MAX        1024u
 #define TICKS_PER_US         50u /* 49.875 MHz Xenon timebase ~50 ticks/us */
 
+#define FLAG_EXT_CODEC       0x0010u
+
 enum {
-	FMT_GRAY4  = 1,
-	FMT_GRAY8  = 2,
-	FMT_RGB332 = 3,
-	FMT_RGB565 = 4,
-	FMT_BGR888 = 5,
-	FMT_BGRA32 = 6,
+	FMT_GRAY4    = 1,
+	FMT_GRAY8    = 2,
+	FMT_RGB332   = 3,
+	FMT_RGB565   = 4,
+	FMT_BGR888   = 5,
+	FMT_BGRA32   = 6,
+	FMT_YCBCR420 = 7,
 };
 
 enum {
 	COMP_RAW = 0,
 	COMP_LZ4 = 1,
+	COMP_RLE = 2,
 };
+
+/* Block high-byte tags for FLAG_EXT_CODEC streams */
+#define BLK_TAG_RAW      0x55000000u /* 'U' full strip raw */
+#define BLK_TAG_LZ4      0x4C000000u /* 'L' full strip lz4 */
+#define BLK_TAG_RLE      0x52000000u /* 'R' full strip rle */
+#define BLK_TAG_NEW_RAW  0x4E000000u /* 'N' NEW tile batch raw */
+#define BLK_TAG_NEW_LZ4  0x4B000000u /* 'K' NEW tile batch lz4 */
+#define BLK_TAG_NEW_RLE  0x4D000000u /* 'M' NEW tile batch rle */
+#define BLK_TAG_T4_META  0x54000000u /* 'T' T4 tile ops block */
 
 typedef struct {
 	uint16_t sin_family;
@@ -77,29 +96,50 @@ typedef struct {
 
 typedef struct {
 	uint32_t mem_us;
+	uint32_t hash_us;
 	uint32_t enc_us;
-	uint32_t lz4_us;
+	uint32_t comp_us;
 	uint32_t send_us;
 	uint32_t total_us;
 	uint32_t wire_bytes;
 	uint32_t raw_bytes;
 	uint32_t fmt;
+	uint32_t codec;
 	uint32_t w;
 	uint32_t h;
 	uint32_t tiled;
 	uint32_t accel;
+	uint32_t ops_skip;
+	uint32_t ops_ref;
+	uint32_t ops_new;
+	uint32_t frame_id;
+	uint32_t dict_gen;
 } shot_prof_t;
 
-/* Static BSS (~150 KiB total — keeps plugin image tiny and L1-friendly). */
-static uint8_t     g_wsadata[WSADATA_BYTES];
-static uint8_t     g_strip_raw[STRIP_RAW_MAX] __attribute__((aligned(16)));
-static uint8_t     g_strip_comp[STRIP_RAW_MAX] __attribute__((aligned(16)));
-static uint16_t    g_lz4_ht[4096] __attribute__((aligned(16)));
-static uint64_t    g_tile64[512] __attribute__((aligned(128))); /* 4 KiB = one 32x32 BGRA macro-tile */
-static uint16_t    g_tile_lut[1024] __attribute__((aligned(128))); /* 2 KiB LUT: [ty*32 + tx] -> pixel idx 0..1023 */
-static char        g_req_buf[REQ_BUF_MAX];
-static char        g_text_buf[RESP_TEXT_MAX];
-static shot_prof_t g_prof;
+/* Static BSS (~200 KiB total — keeps plugin well under 0x91580000 limit). */
+static uint8_t      g_wsadata[WSADATA_BYTES];
+static uint8_t      g_strip_raw[STRIP_RAW_MAX] __attribute__((aligned(16)));
+static uint8_t      g_strip_comp[STRIP_RAW_MAX] __attribute__((aligned(16)));
+static lz4t_state_t g_lz4_st __attribute__((aligned(16)));
+static uint64_t     g_tile64[512] __attribute__((aligned(128))); /* 4 KiB = one 32x32 BGRA macro-tile */
+static uint16_t     g_tile_lut[1024] __attribute__((aligned(128))); /* 2 KiB LUT */
+static uint64_t     g_prev_hash[MAX_TILES]; /* 16 KiB */
+static uint64_t     g_dict_hash[DICT_SLOTS]; /* 16 KiB */
+static uint8_t      g_tile_ops[TILE_OPS_MAX];
+static uint8_t      g_tile_raw[4096] __attribute__((aligned(16)));
+static char         g_req_buf[REQ_BUF_MAX];
+static char         g_text_buf[RESP_TEXT_MAX];
+static shot_prof_t  g_prof;
+
+/* Tile delta/dict session state */
+static uint32_t g_dict_gen = 0;
+static uint32_t g_last_frame_id = 0;
+static uint32_t g_frame_seq = 0;
+static uint16_t g_sess_fmt = 0;
+static uint32_t g_sess_w = 0;
+static uint32_t g_sess_h = 0;
+static uint32_t g_sess_pitch = 0;
+static uint32_t g_sess_scale = 0;
 
 /* ---- Freestanding helpers ---- */
 
@@ -114,6 +154,23 @@ static void my_memset(void *dst, uint8_t v, uint32_t n)
 {
 	uint8_t *d = (uint8_t *)dst;
 	for (uint32_t i = 0; i < n; i++) d[i] = v;
+}
+
+static void my_memcpy(void *dst, const void *src, uint32_t n)
+{
+	uint8_t *d = (uint8_t *)dst;
+	const uint8_t *s = (const uint8_t *)src;
+	uint32_t i = 0;
+	while (i + 4u <= n) {
+		uint32_t v;
+		__builtin_memcpy(&v, s + i, 4);
+		__builtin_memcpy(d + i, &v, 4);
+		i += 4u;
+	}
+	while (i < n) {
+		d[i] = s[i];
+		i++;
+	}
 }
 
 static bool my_streq(const char *a, const char *b)
@@ -234,13 +291,33 @@ static uint32_t tokenize(char *line, char *toks[], uint32_t max_toks)
 
 static uint16_t parse_fmt(const char *s)
 {
-	if (my_streq(s, "gray4"))  return FMT_GRAY4;
-	if (my_streq(s, "gray8"))  return FMT_GRAY8;
-	if (my_streq(s, "rgb332")) return FMT_RGB332;
-	if (my_streq(s, "rgb565")) return FMT_RGB565;
-	if (my_streq(s, "bgr888")) return FMT_BGR888;
-	if (my_streq(s, "bgra32")) return FMT_BGRA32;
+	if (my_streq(s, "gray4"))    return FMT_GRAY4;
+	if (my_streq(s, "gray8"))    return FMT_GRAY8;
+	if (my_streq(s, "rgb332"))   return FMT_RGB332;
+	if (my_streq(s, "rgb565"))   return FMT_RGB565;
+	if (my_streq(s, "bgr888"))   return FMT_BGR888;
+	if (my_streq(s, "bgra32"))   return FMT_BGRA32;
+	if (my_streq(s, "ycbcr420")) return FMT_YCBCR420;
+	if (my_streq(s, "yuv"))      return FMT_YCBCR420;
 	return 0;
+}
+
+static int parse_codec(const char *s)
+{
+	if (my_streq(s, "raw")) return COMP_RAW;
+	if (my_streq(s, "lz4")) return COMP_LZ4;
+	if (my_streq(s, "rle")) return COMP_RLE;
+	return -1;
+}
+
+static uint32_t rle_elem_for(uint16_t fmt)
+{
+	switch (fmt) {
+	case FMT_RGB565: return 2u;
+	case FMT_BGR888: return 3u;
+	case FMT_BGRA32: return 4u;
+	default:         return 1u;
+	}
 }
 
 static bool send_all(int32_t sock, const uint8_t *buf, uint32_t len)
@@ -268,6 +345,13 @@ static bool recv_line(int32_t sock, char *buf, uint32_t cap)
 	}
 	buf[pos] = '\0';
 	return true;
+}
+
+static inline uint8_t clamp_u8(int32_t v)
+{
+	if (v < 0) return 0u;
+	if (v > 255) return 255u;
+	return (uint8_t)v;
 }
 
 /* ---- Precomputed 32x32 Xenos macro-tile Lookup Table (LUT) ---- */
@@ -369,42 +453,93 @@ static void probe_frontbuffer(fb_probe_t *p)
 	}
 }
 
-/* Copy one 4 KiB 32x32 macro-tile sequentially with 64-bit loads + dcbt prefetch into L1-cached g_tile64. */
+/* Copy one 4 KiB 32x32 macro-tile sequentially with 64-bit ld + dcbt prefetch into L1-cached g_tile64. */
 static inline void copy_tile_4k(const uint8_t *fb_ptr, uint32_t macro_x, uint32_t macro_y, uint32_t macros_per_row)
 {
 	const uint64_t *src = (const uint64_t *)(fb_ptr + ((macro_x + macro_y * macros_per_row) << 12));
 	uint64_t *dst = g_tile64;
-	/* Prefetch first 2 cache lines (128B each on Xenon!) */
 	__asm__ volatile("dcbt 0, %0" : : "r"(src));
 	__asm__ volatile("dcbt 0, %0" : : "r"(src + 16));
 	for (uint32_t i = 0; i < 512u; i += 16u) {
 		if (i + 32u < 512u)
 			__asm__ volatile("dcbt 0, %0" : : "r"(src + i + 32u));
-		uint64_t a0 = src[i],      a1 = src[i + 1u],  a2 = src[i + 2u],  a3 = src[i + 3u];
-		uint64_t a4 = src[i + 4u], a5 = src[i + 5u],  a6 = src[i + 6u],  a7 = src[i + 7u];
-		uint64_t b0 = src[i + 8u], b1 = src[i + 9u],  b2 = src[i + 10u], b3 = src[i + 11u];
-		uint64_t b4 = src[i + 12u],b5 = src[i + 13u], b6 = src[i + 14u], b7 = src[i + 15u];
-		dst[i]      = a0; dst[i + 1u]  = a1; dst[i + 2u]  = a2; dst[i + 3u]  = a3;
-		dst[i + 4u] = a4; dst[i + 5u]  = a5; dst[i + 6u]  = a6; dst[i + 7u]  = a7;
-		dst[i + 8u] = b0; dst[i + 9u]  = b1; dst[i + 10u] = b2; dst[i + 11u] = b3;
-		dst[i + 12u]= b4; dst[i + 13u] = b5; dst[i + 14u] = b6; dst[i + 15u] = b7;
+		uint64_t a0 = src[i],       a1 = src[i + 1u],  a2 = src[i + 2u],  a3 = src[i + 3u];
+		uint64_t a4 = src[i + 4u],  a5 = src[i + 5u],  a6 = src[i + 6u],  a7 = src[i + 7u];
+		uint64_t b0 = src[i + 8u],  b1 = src[i + 9u],  b2 = src[i + 10u], b3 = src[i + 11u];
+		uint64_t b4 = src[i + 12u], b5 = src[i + 13u], b6 = src[i + 14u], b7 = src[i + 15u];
+		dst[i]       = a0; dst[i + 1u]  = a1; dst[i + 2u]  = a2; dst[i + 3u]  = a3;
+		dst[i + 4u]  = a4; dst[i + 5u]  = a5; dst[i + 6u]  = a6; dst[i + 7u]  = a7;
+		dst[i + 8u]  = b0; dst[i + 9u]  = b1; dst[i + 10u] = b2; dst[i + 11u] = b3;
+		dst[i + 12u] = b4; dst[i + 13u] = b5; dst[i + 14u] = b6; dst[i + 15u] = b7;
 	}
+}
+
+/* Fused 64-bit tile copy + fast avalanche 64-bit hash (for dirty-tile & tile-dict). */
+static inline uint64_t copy_tile_4k_hash(const uint8_t *fb_ptr, uint32_t macro_x, uint32_t macro_y,
+                                         uint32_t macros_per_row, uint32_t valid_rows)
+{
+	const uint64_t *src = (const uint64_t *)(fb_ptr + ((macro_x + macro_y * macros_per_row) << 12));
+	uint64_t *dst = g_tile64;
+	uint64_t h1 = 0x9E3779B97F4A7C15ULL;
+	uint64_t h2 = 0xBF58476D1CE4E5B9ULL ^ ((uint64_t)valid_rows * 0x9E3779B185EBCA87ULL);
+	__asm__ volatile("dcbt 0, %0" : : "r"(src));
+	__asm__ volatile("dcbt 0, %0" : : "r"(src + 16));
+	for (uint32_t i = 0; i < 512u; i += 16u) {
+		if (i + 32u < 512u)
+			__asm__ volatile("dcbt 0, %0" : : "r"(src + i + 32u));
+		uint64_t a0 = src[i],       a1 = src[i + 1u],  a2 = src[i + 2u],  a3 = src[i + 3u];
+		uint64_t a4 = src[i + 4u],  a5 = src[i + 5u],  a6 = src[i + 6u],  a7 = src[i + 7u];
+		uint64_t b0 = src[i + 8u],  b1 = src[i + 9u],  b2 = src[i + 10u], b3 = src[i + 11u];
+		uint64_t b4 = src[i + 12u], b5 = src[i + 13u], b6 = src[i + 14u], b7 = src[i + 15u];
+		dst[i]       = a0; dst[i + 1u]  = a1; dst[i + 2u]  = a2; dst[i + 3u]  = a3;
+		dst[i + 4u]  = a4; dst[i + 5u]  = a5; dst[i + 6u]  = a6; dst[i + 7u]  = a7;
+		dst[i + 8u]  = b0; dst[i + 9u]  = b1; dst[i + 10u] = b2; dst[i + 11u] = b3;
+		dst[i + 12u] = b4; dst[i + 13u] = b5; dst[i + 14u] = b6; dst[i + 15u] = b7;
+		uint64_t m0 = a0 ^ ((a1 << 1) | (a1 >> 63)) ^ ((a2 << 2) | (a2 >> 62)) ^ ((a3 << 3) | (a3 >> 61));
+		uint64_t m1 = a4 ^ ((a5 << 1) | (a5 >> 63)) ^ ((a6 << 2) | (a6 >> 62)) ^ ((a7 << 3) | (a7 >> 61));
+		uint64_t m2 = b0 ^ ((b1 << 1) | (b1 >> 63)) ^ ((b2 << 2) | (b2 >> 62)) ^ ((b3 << 3) | (b3 >> 61));
+		uint64_t m3 = b4 ^ ((b5 << 1) | (b5 >> 63)) ^ ((b6 << 2) | (b6 >> 62)) ^ ((b7 << 3) | (b7 >> 61));
+		h1 = (h1 ^ m0) * 0x100000001B3ULL;
+		h2 = (h2 ^ m1) * 0x100000001B3ULL;
+		h1 = ((h1 << 27) | (h1 >> 37)) ^ m2;
+		h2 = ((h2 << 31) | (h2 >> 33)) ^ m3;
+	}
+	uint64_t h = h1 ^ (h2 * 0x9E3779B185EBCA87ULL);
+	h ^= h >> 30;
+	h *= 0xBF58476D1CE4E5B9ULL;
+	h ^= h >> 27;
+	return (h == 0ULL) ? 1ULL : h;
 }
 
 static inline uint32_t row_bytes_for(uint16_t fmt, uint32_t out_w)
 {
 	switch (fmt) {
-	case FMT_GRAY4:  return (out_w + 1u) >> 1;
-	case FMT_GRAY8:  return out_w;
-	case FMT_RGB332: return out_w;
-	case FMT_RGB565: return out_w * 2u;
-	case FMT_BGR888: return out_w * 3u;
-	case FMT_BGRA32: return out_w * 4u;
-	default:         return 0;
+	case FMT_GRAY4:    return (out_w + 1u) >> 1;
+	case FMT_GRAY8:    return out_w;
+	case FMT_RGB332:   return out_w;
+	case FMT_RGB565:   return out_w * 2u;
+	case FMT_BGR888:   return out_w * 3u;
+	case FMT_BGRA32:   return out_w * 4u;
+	case FMT_YCBCR420: return (out_w * 3u) >> 1; /* average per row; must use even rows */
+	default:           return 0;
 	}
 }
 
-/* ---- Specialized branchless direct lwz row encoder (using LUT!) ---- */
+static inline uint32_t tile_bytes_for(uint16_t fmt, uint32_t tw, uint32_t th)
+{
+	switch (fmt) {
+	case FMT_GRAY4:    return ((tw + 1u) >> 1) * th;
+	case FMT_GRAY8:    return tw * th;
+	case FMT_RGB332:   return tw * th;
+	case FMT_RGB565:   return tw * th * 2u;
+	case FMT_BGR888:   return tw * th * 3u;
+	case FMT_BGRA32:   return tw * th * 4u;
+	case FMT_YCBCR420: return tw * th + 2u * ((tw >> 1) * (th >> 1));
+	default:           return 0;
+	}
+}
+
+/* ---- Specialized direct lwz row encoder (using LUT, scale >= 2) ---- */
 static void encode_row_direct_lut(const uint32_t *fb32, uint32_t mpr, uint32_t sx0, uint32_t sy,
                                   uint32_t out_w, uint32_t scale, uint16_t fmt, uint8_t *dst)
 {
@@ -416,7 +551,7 @@ static void encode_row_direct_lut(const uint32_t *fb32, uint32_t mpr, uint32_t s
 		uint32_t sx = sx0;
 		for (uint32_t ox = 0; ox < out_w; ox++, sx += scale) {
 			uint32_t px = fb32[((my_base + (sx >> 5)) << 10) + lut_row[sx & 31u]];
-			d16[ox] = (uint16_t)(((px & 0x0000F800u)) | ((px >> 13) & 0x07E0u) | (px >> 27));
+			d16[ox] = (uint16_t)((px & 0x0000F800u) | ((px >> 13) & 0x07E0u) | (px >> 27));
 		}
 		return;
 	}
@@ -464,14 +599,171 @@ static void encode_row_direct_lut(const uint32_t *fb32, uint32_t mpr, uint32_t s
 		}
 		return;
 	}
-	/* FMT_BGRA32 */
 	uint32_t *d32 = (uint32_t *)dst;
 	uint32_t sx = sx0;
 	for (uint32_t ox = 0; ox < out_w; ox++, sx += scale)
 		d32[ox] = fb32[((my_base + (sx >> 5)) << 10) + lut_row[sx & 31u]];
 }
 
-/* ---- Specialized branchless tile-cached + LUT strip encoder (for scale==1 hd/raw/crop) ---- */
+/* Encode one 2-row pair directly into planar YCbCr 4:2:0 (for scale >= 2 strips). */
+static void encode_ycbcr420_2rows_direct(const uint32_t *fb32, uint32_t mpr, uint32_t sx0, uint32_t sy0,
+                                         uint32_t out_w, uint32_t scale, uint8_t *y0_dst, uint8_t *y1_dst,
+                                         uint8_t *cb_dst, uint8_t *cr_dst)
+{
+	uint32_t my0 = (sy0 >> 5) * mpr;
+	uint32_t my1 = ((sy0 + scale) >> 5) * mpr;
+	const uint16_t *lut0 = g_tile_lut + ((sy0 & 31u) << 5);
+	const uint16_t *lut1 = g_tile_lut + (((sy0 + scale) & 31u) << 5);
+	uint32_t sx = sx0;
+	uint32_t hw = out_w >> 1;
+	for (uint32_t hx = 0; hx < hw; hx++) {
+		uint32_t s0 = sx, s1 = sx + scale;
+		sx += scale * 2u;
+		uint32_t p00 = fb32[((my0 + (s0 >> 5)) << 10) + lut0[s0 & 31u]];
+		uint32_t p01 = fb32[((my0 + (s1 >> 5)) << 10) + lut0[s1 & 31u]];
+		uint32_t p10 = fb32[((my1 + (s0 >> 5)) << 10) + lut1[s0 & 31u]];
+		uint32_t p11 = fb32[((my1 + (s1 >> 5)) << 10) + lut1[s1 & 31u]];
+		int32_t r00 = (int32_t)((p00 >> 8) & 0xFFu), g00 = (int32_t)((p00 >> 16) & 0xFFu), b00 = (int32_t)(p00 >> 24);
+		int32_t r01 = (int32_t)((p01 >> 8) & 0xFFu), g01 = (int32_t)((p01 >> 16) & 0xFFu), b01 = (int32_t)(p01 >> 24);
+		int32_t r10 = (int32_t)((p10 >> 8) & 0xFFu), g10 = (int32_t)((p10 >> 16) & 0xFFu), b10 = (int32_t)(p10 >> 24);
+		int32_t r11 = (int32_t)((p11 >> 8) & 0xFFu), g11 = (int32_t)((p11 >> 16) & 0xFFu), b11 = (int32_t)(p11 >> 24);
+		y0_dst[hx * 2u]      = (uint8_t)((77 * r00 + 150 * g00 + 29 * b00) >> 8);
+		y0_dst[hx * 2u + 1u] = (uint8_t)((77 * r01 + 150 * g01 + 29 * b01) >> 8);
+		y1_dst[hx * 2u]      = (uint8_t)((77 * r10 + 150 * g10 + 29 * b10) >> 8);
+		y1_dst[hx * 2u + 1u] = (uint8_t)((77 * r11 + 150 * g11 + 29 * b11) >> 8);
+		int32_t ra = (r00 + r01 + r10 + r11) >> 2;
+		int32_t ga = (g00 + g01 + g10 + g11) >> 2;
+		int32_t ba = (b00 + b01 + b10 + b11) >> 2;
+		cb_dst[hx] = clamp_u8(((-43 * ra - 85 * ga + 128 * ba + 128) >> 8) + 128);
+		cr_dst[hx] = clamp_u8(((128 * ra - 107 * ga - 21 * ba + 128) >> 8) + 128);
+	}
+}
+
+/* Encode current L1-cached g_tile64 into a contiguous (tw x th) tile buffer. */
+static uint32_t encode_current_tile(uint16_t fmt, uint32_t tw, uint32_t th, uint8_t *dst)
+{
+	const uint32_t *tile32 = (const uint32_t *)g_tile64;
+	if (fmt == FMT_RGB565) {
+		uint16_t *d16 = (uint16_t *)dst;
+		for (uint32_t r = 0; r < th; r++) {
+			const uint16_t *lut = g_tile_lut + (r << 5);
+			uint32_t base = r * tw;
+			uint32_t x = 0;
+			for (; x + 4u <= tw; x += 4u) {
+				uint32_t p0 = tile32[lut[x]];
+				uint32_t p1 = tile32[lut[x + 1u]];
+				uint32_t p2 = tile32[lut[x + 2u]];
+				uint32_t p3 = tile32[lut[x + 3u]];
+				d16[base + x]      = (uint16_t)((p0 & 0xF800u) | ((p0 >> 13) & 0x07E0u) | (p0 >> 27));
+				d16[base + x + 1u] = (uint16_t)((p1 & 0xF800u) | ((p1 >> 13) & 0x07E0u) | (p1 >> 27));
+				d16[base + x + 2u] = (uint16_t)((p2 & 0xF800u) | ((p2 >> 13) & 0x07E0u) | (p2 >> 27));
+				d16[base + x + 3u] = (uint16_t)((p3 & 0xF800u) | ((p3 >> 13) & 0x07E0u) | (p3 >> 27));
+			}
+			for (; x < tw; x++) {
+				uint32_t px = tile32[lut[x]];
+				d16[base + x] = (uint16_t)((px & 0xF800u) | ((px >> 13) & 0x07E0u) | (px >> 27));
+			}
+		}
+		return tw * th * 2u;
+	}
+	if (fmt == FMT_BGR888) {
+		uint8_t *d = dst;
+		for (uint32_t r = 0; r < th; r++) {
+			const uint16_t *lut = g_tile_lut + (r << 5);
+			for (uint32_t x = 0; x < tw; x++, d += 3) {
+				uint32_t px = tile32[lut[x]];
+				d[0] = (uint8_t)(px >> 24);
+				d[1] = (uint8_t)(px >> 16);
+				d[2] = (uint8_t)(px >> 8);
+			}
+		}
+		return tw * th * 3u;
+	}
+	if (fmt == FMT_YCBCR420) {
+		uint32_t hw = tw >> 1;
+		uint32_t hh = th >> 1;
+		uint8_t *y_plane = dst;
+		uint8_t *cb_plane = dst + tw * th;
+		uint8_t *cr_plane = cb_plane + hw * hh;
+		for (uint32_t hy = 0; hy < hh; hy++) {
+			uint32_t r0 = hy * 2u;
+			const uint16_t *lut0 = g_tile_lut + (r0 << 5);
+			const uint16_t *lut1 = g_tile_lut + ((r0 + 1u) << 5);
+			uint8_t *yr0 = y_plane + r0 * tw;
+			uint8_t *yr1 = yr0 + tw;
+			uint8_t *cb_r = cb_plane + hy * hw;
+			uint8_t *cr_r = cr_plane + hy * hw;
+			for (uint32_t hx = 0; hx < hw; hx++) {
+				uint32_t x0 = hx * 2u;
+				uint32_t p00 = tile32[lut0[x0]];
+				uint32_t p01 = tile32[lut0[x0 + 1u]];
+				uint32_t p10 = tile32[lut1[x0]];
+				uint32_t p11 = tile32[lut1[x0 + 1u]];
+				int32_t r00 = (int32_t)((p00 >> 8) & 0xFFu), g00 = (int32_t)((p00 >> 16) & 0xFFu), b00 = (int32_t)(p00 >> 24);
+				int32_t r01 = (int32_t)((p01 >> 8) & 0xFFu), g01 = (int32_t)((p01 >> 16) & 0xFFu), b01 = (int32_t)(p01 >> 24);
+				int32_t r10 = (int32_t)((p10 >> 8) & 0xFFu), g10 = (int32_t)((p10 >> 16) & 0xFFu), b10 = (int32_t)(p10 >> 24);
+				int32_t r11 = (int32_t)((p11 >> 8) & 0xFFu), g11 = (int32_t)((p11 >> 16) & 0xFFu), b11 = (int32_t)(p11 >> 24);
+				yr0[x0]      = (uint8_t)((77 * r00 + 150 * g00 + 29 * b00) >> 8);
+				yr0[x0 + 1u] = (uint8_t)((77 * r01 + 150 * g01 + 29 * b01) >> 8);
+				yr1[x0]      = (uint8_t)((77 * r10 + 150 * g10 + 29 * b10) >> 8);
+				yr1[x0 + 1u] = (uint8_t)((77 * r11 + 150 * g11 + 29 * b11) >> 8);
+				int32_t ra = (r00 + r01 + r10 + r11) >> 2;
+				int32_t ga = (g00 + g01 + g10 + g11) >> 2;
+				int32_t ba = (b00 + b01 + b10 + b11) >> 2;
+				cb_r[hx] = clamp_u8(((-43 * ra - 85 * ga + 128 * ba + 128) >> 8) + 128);
+				cr_r[hx] = clamp_u8(((128 * ra - 107 * ga - 21 * ba + 128) >> 8) + 128);
+			}
+		}
+		return tw * th + 2u * hw * hh;
+	}
+	if (fmt == FMT_RGB332) {
+		for (uint32_t r = 0; r < th; r++) {
+			const uint16_t *lut = g_tile_lut + (r << 5);
+			uint8_t *d = dst + r * tw;
+			for (uint32_t x = 0; x < tw; x++) {
+				uint32_t px = tile32[lut[x]];
+				d[x] = (uint8_t)(((px >> 8) & 0xE0u) | ((px >> 19) & 0x1Cu) | (px >> 30));
+			}
+		}
+		return tw * th;
+	}
+	if (fmt == FMT_GRAY8) {
+		for (uint32_t r = 0; r < th; r++) {
+			const uint16_t *lut = g_tile_lut + (r << 5);
+			uint8_t *d = dst + r * tw;
+			for (uint32_t x = 0; x < tw; x++) {
+				uint32_t px = tile32[lut[x]];
+				d[x] = (uint8_t)((((px >> 8) & 0xFFu) * 77u + ((px >> 16) & 0xFFu) * 150u + (px >> 24) * 29u) >> 8);
+			}
+		}
+		return tw * th;
+	}
+	if (fmt == FMT_BGRA32) {
+		uint32_t *d32 = (uint32_t *)dst;
+		for (uint32_t r = 0; r < th; r++) {
+			const uint16_t *lut = g_tile_lut + (r << 5);
+			uint32_t base = r * tw;
+			for (uint32_t x = 0; x < tw; x++) d32[base + x] = tile32[lut[x]];
+		}
+		return tw * th * 4u;
+	}
+	/* FMT_GRAY4 */
+	uint32_t rb = (tw + 1u) >> 1;
+	for (uint32_t r = 0; r < th; r++) {
+		const uint16_t *lut = g_tile_lut + (r << 5);
+		uint8_t *d = dst + r * rb;
+		for (uint32_t x = 0; x < tw; x += 2u) {
+			uint32_t p0 = tile32[lut[x]];
+			uint32_t l0 = (((p0 >> 8) & 0xFFu) * 77u + ((p0 >> 16) & 0xFFu) * 150u + (p0 >> 24) * 29u) >> 12;
+			uint32_t p1 = (x + 1u < tw) ? tile32[lut[x + 1u]] : 0u;
+			uint32_t l1 = (x + 1u < tw) ? ((((p1 >> 8) & 0xFFu) * 77u + ((p1 >> 16) & 0xFFu) * 150u + (p1 >> 24) * 29u) >> 12) : 0u;
+			d[x >> 1] = (uint8_t)((l0 << 4) | (l1 & 0x0Fu));
+		}
+	}
+	return rb * th;
+}
+
+/* ---- Specialized tile-cached + LUT strip encoder (scale==1 full strips) ---- */
 static void encode_strip_tiled_lut(const uint8_t *fb_ptr, uint32_t mpr, uint32_t crop_x, uint32_t sy_base,
                                    uint32_t out_w, uint32_t nrows, uint16_t fmt, uint32_t rbytes, uint8_t *dst,
                                    uint32_t *acc_mem_tb, uint32_t *acc_enc_tb)
@@ -483,6 +775,10 @@ static void encode_strip_tiled_lut(const uint8_t *fb_ptr, uint32_t mpr, uint32_t
 	const uint32_t my_end = (sy_base + nrows - 1u) >> 5;
 	const uint32_t mx_start = sx_start >> 5;
 	const uint32_t mx_end = (sx_end - 1u) >> 5;
+	uint8_t *y_plane = dst;
+	uint8_t *cb_plane = dst + out_w * nrows;
+	uint8_t *cr_plane = cb_plane + (out_w >> 1) * (nrows >> 1);
+	uint32_t hw = out_w >> 1;
 
 	for (uint32_t my = my_start; my <= my_end; my++) {
 		uint32_t y_lo = my << 5;
@@ -539,6 +835,34 @@ static void encode_strip_tiled_lut(const uint8_t *fb_ptr, uint32_t mpr, uint32_t
 						d[2] = (uint8_t)(px >> 8);
 					}
 				}
+			} else if (fmt == FMT_YCBCR420) {
+				for (uint32_t r = r_lo; r + 1u < r_hi; r += 2u) {
+					const uint16_t *lut0 = g_tile_lut + (((sy_base + r) & 31u) << 5) + tx_lo;
+					const uint16_t *lut1 = g_tile_lut + (((sy_base + r + 1u) & 31u) << 5) + tx_lo;
+					uint8_t *yr0 = y_plane + r * out_w + ox_lo;
+					uint8_t *yr1 = yr0 + out_w;
+					uint8_t *cb_r = cb_plane + (r >> 1) * hw + (ox_lo >> 1);
+					uint8_t *cr_r = cr_plane + (r >> 1) * hw + (ox_lo >> 1);
+					for (uint32_t x = 0; x + 1u < span; x += 2u) {
+						uint32_t p00 = tile32[lut0[x]];
+						uint32_t p01 = tile32[lut0[x + 1u]];
+						uint32_t p10 = tile32[lut1[x]];
+						uint32_t p11 = tile32[lut1[x + 1u]];
+						int32_t r00 = (int32_t)((p00 >> 8) & 0xFFu), g00 = (int32_t)((p00 >> 16) & 0xFFu), b00 = (int32_t)(p00 >> 24);
+						int32_t r01 = (int32_t)((p01 >> 8) & 0xFFu), g01 = (int32_t)((p01 >> 16) & 0xFFu), b01 = (int32_t)(p01 >> 24);
+						int32_t r10 = (int32_t)((p10 >> 8) & 0xFFu), g10 = (int32_t)((p10 >> 16) & 0xFFu), b10 = (int32_t)(p10 >> 24);
+						int32_t r11 = (int32_t)((p11 >> 8) & 0xFFu), g11 = (int32_t)((p11 >> 16) & 0xFFu), b11 = (int32_t)(p11 >> 24);
+						yr0[x]      = (uint8_t)((77 * r00 + 150 * g00 + 29 * b00) >> 8);
+						yr0[x + 1u] = (uint8_t)((77 * r01 + 150 * g01 + 29 * b01) >> 8);
+						yr1[x]      = (uint8_t)((77 * r10 + 150 * g10 + 29 * b10) >> 8);
+						yr1[x + 1u] = (uint8_t)((77 * r11 + 150 * g11 + 29 * b11) >> 8);
+						int32_t ra = (r00 + r01 + r10 + r11) >> 2;
+						int32_t ga = (g00 + g01 + g10 + g11) >> 2;
+						int32_t ba = (b00 + b01 + b10 + b11) >> 2;
+						cb_r[x >> 1] = clamp_u8(((-43 * ra - 85 * ga + 128 * ba + 128) >> 8) + 128);
+						cr_r[x >> 1] = clamp_u8(((128 * ra - 107 * ga - 21 * ba + 128) >> 8) + 128);
+					}
+				}
 			} else if (fmt == FMT_RGB332) {
 				for (uint32_t r = r_lo; r < r_hi; r++) {
 					const uint16_t *lut = g_tile_lut + (((sy_base + r) & 31u) << 5) + tx_lo;
@@ -561,17 +885,13 @@ static void encode_strip_tiled_lut(const uint8_t *fb_ptr, uint32_t mpr, uint32_t
 				for (uint32_t r = r_lo; r < r_hi; r++) {
 					const uint16_t *lut = g_tile_lut + (((sy_base + r) & 31u) << 5) + tx_lo;
 					uint32_t *d32 = (uint32_t *)(dst + r * rbytes) + ox_lo;
-					for (uint32_t x = 0; x < span; x++)
-						d32[x] = tile32[lut[x]];
+					for (uint32_t x = 0; x < span; x++) d32[x] = tile32[lut[x]];
 				}
 			} else {
-				/* FMT_GRAY4 fallback: direct row handles even/odd nibbles cleanly */
 				for (uint32_t r = r_lo; r < r_hi; r++) {
 					const uint16_t *lut = g_tile_lut + (((sy_base + r) & 31u) << 5);
 					uint8_t *row_dst = dst + r * rbytes;
-					uint32_t ox = ox_lo & ~1u;
-					if (ox < ox_lo) ox = ox_lo;
-					for (; ox < ox_hi; ox += 2u) {
+					for (uint32_t ox = ox_lo; ox < ox_hi; ox += 2u) {
 						uint32_t p0 = tile32[lut[(sx_start + ox) & 31u]];
 						uint32_t l0 = (((p0 >> 8) & 0xFFu) * 77u + ((p0 >> 16) & 0xFFu) * 150u + (p0 >> 24) * 29u) >> 12;
 						uint32_t l1 = 0;
@@ -597,39 +917,99 @@ static bool send_shot_error(int32_t sock, uint16_t code)
 	return send_all(sock, hdr, sizeof(hdr));
 }
 
-static bool handle_shot(int32_t sock, uint16_t fmt, uint32_t crop_x, uint32_t crop_y,
-                        uint32_t crop_w, uint32_t crop_h, uint32_t scale, uint16_t comp, uint32_t accel)
+/* Compress & send one block inside X3S1 comp=1 framing (legacy or ext_codec). */
+static bool send_comp_block(int32_t sock, uint16_t fmt, uint16_t codec, uint32_t accel,
+                            const uint8_t *raw_buf, uint32_t raw_len, bool ext_mode, bool is_new_tile,
+                            uint32_t *acc_comp_tb, uint32_t *acc_send_tb, uint32_t *wire_total)
+{
+	uint8_t bhdr[8];
+	if (codec == COMP_RAW) {
+		uint32_t ts0 = read_tb_low();
+		uint32_t tag = is_new_tile ? (BLK_TAG_NEW_RAW | raw_len) : (ext_mode ? (BLK_TAG_RAW | raw_len) : raw_len);
+		put_be32(bhdr, tag);
+		put_be32(bhdr + 4, raw_len);
+		if (!send_all(sock, bhdr, 8u) || !send_all(sock, raw_buf, raw_len)) return false;
+		*acc_send_tb += (read_tb_low() - ts0);
+		*wire_total += 8u + raw_len;
+		return true;
+	}
+
+	uint32_t tc0 = read_tb_low();
+	uint32_t clen = 0;
+	if (codec == COMP_LZ4)
+		clen = lz4t_compress_epoch(raw_buf, raw_len, g_strip_comp, STRIP_RAW_MAX, &g_lz4_st, accel);
+	else if (codec == COMP_RLE)
+		clen = rlet_compress_elem(raw_buf, raw_len, g_strip_comp, STRIP_RAW_MAX, rle_elem_for(fmt));
+	*acc_comp_tb += (read_tb_low() - tc0);
+
+	uint32_t ts0 = read_tb_low();
+	if (clen > 0 && clen < raw_len) {
+		uint32_t tag = raw_len;
+		if (ext_mode) {
+			if (is_new_tile)
+				tag = ((codec == COMP_RLE) ? BLK_TAG_NEW_RLE : BLK_TAG_NEW_LZ4) | raw_len;
+			else
+				tag = ((codec == COMP_RLE) ? BLK_TAG_RLE : BLK_TAG_LZ4) | raw_len;
+		}
+		put_be32(bhdr, tag);
+		put_be32(bhdr + 4, clen);
+		if (!send_all(sock, bhdr, 8u) || !send_all(sock, g_strip_comp, clen)) return false;
+		*wire_total += 8u + clen;
+	} else {
+		uint32_t tag = is_new_tile ? (BLK_TAG_NEW_RAW | raw_len) : (ext_mode ? (BLK_TAG_RAW | raw_len) : raw_len);
+		put_be32(bhdr, tag);
+		put_be32(bhdr + 4, raw_len);
+		if (!send_all(sock, bhdr, 8u) || !send_all(sock, raw_buf, raw_len)) return false;
+		*wire_total += 8u + raw_len;
+	}
+	*acc_send_tb += (read_tb_low() - ts0);
+	return true;
+}
+
+static bool handle_shot_strip(int32_t sock, uint16_t fmt, uint32_t crop_x, uint32_t crop_y,
+                              uint32_t crop_w, uint32_t crop_h, uint32_t scale, uint16_t codec,
+                              uint32_t accel, bool ext_mode)
 {
 	uint32_t t0 = read_tb_low();
 	fb_probe_t fb;
 	probe_frontbuffer(&fb);
-	if (!fb.ok)
-		return send_shot_error(sock, 1u);
+	if (!fb.ok) return send_shot_error(sock, 1u);
 
 	if (scale < 1u) scale = 1u;
 	if (scale > 8u) scale = 8u;
 	if (crop_w == 0 || crop_h == 0) {
 		crop_x = 0; crop_y = 0; crop_w = fb.width; crop_h = fb.height;
 	}
-	if (crop_x >= fb.width || crop_y >= fb.height)
-		return send_shot_error(sock, 2u);
+	if (crop_x >= fb.width || crop_y >= fb.height) return send_shot_error(sock, 2u);
 	if (crop_x + crop_w > fb.width) crop_w = fb.width - crop_x;
 	if (crop_y + crop_h > fb.height) crop_h = fb.height - crop_y;
 
 	uint32_t out_w = crop_w / scale;
 	uint32_t out_h = crop_h / scale;
+	if (fmt == FMT_YCBCR420) {
+		out_w &= ~1u;
+		out_h &= ~1u;
+	}
 	uint32_t rbytes = row_bytes_for(fmt, out_w);
-	if (out_w == 0 || out_h == 0 || rbytes == 0 || rbytes > STRIP_RAW_MAX)
+	if (out_w == 0 || out_h == 0 || rbytes == 0 || rbytes * 2u > STRIP_RAW_MAX)
 		return send_shot_error(sock, 3u);
 
 	uint32_t rows_per_strip = STRIP_RAW_MAX / rbytes;
 	if (rows_per_strip == 0) rows_per_strip = 1u;
 	if (rows_per_strip > out_h) rows_per_strip = out_h;
-	/* Use tiled ld+LUT only for scale==1 (100% tile utilization); direct lwz+LUT wins on scale>=2! */
 	bool use_tiled = (scale == 1u) && (fmt != FMT_GRAY4);
-	if (use_tiled && rows_per_strip > 32u)
-		rows_per_strip = rows_per_strip & ~31u;
+	if (fmt == FMT_YCBCR420) {
+		rows_per_strip &= ~1u;
+		if (use_tiled && rows_per_strip > 32u) rows_per_strip = 32u;
+	} else if (use_tiled && rows_per_strip > 32u) {
+		rows_per_strip &= ~31u;
+	}
 	uint32_t total_raw = rbytes * out_h;
+	if (fmt == FMT_YCBCR420) total_raw = out_w * out_h + 2u * ((out_w >> 1) * (out_h >> 1));
+
+	/* Legacy raw (non-ext) uses comp=0; everything else uses comp=1 so bridge v4 streams cleanly! */
+	uint16_t wire_comp = (!ext_mode && codec == COMP_RAW) ? 0u : 1u;
+	uint16_t flags = (uint16_t)(1u | (fb.cached ? 2u : 0u) | (use_tiled ? 4u : 0u) | 8u | (ext_mode ? FLAG_EXT_CODEC : 0u));
 
 	uint8_t hdr[28];
 	my_memset(hdr, 0, sizeof(hdr));
@@ -638,28 +1018,41 @@ static bool handle_shot(int32_t sock, uint16_t fmt, uint32_t crop_x, uint32_t cr
 	put_be16(hdr + 6, fmt);
 	put_be16(hdr + 8, (uint16_t)out_w);
 	put_be16(hdr + 10, (uint16_t)out_h);
-	put_be16(hdr + 12, comp);
-	put_be16(hdr + 14, (uint16_t)(1u | (fb.cached ? 2u : 0u) | (use_tiled ? 4u : 0u) | 8u)); /* bit3 = v3 LUT */
+	put_be16(hdr + 12, wire_comp);
+	put_be16(hdr + 14, flags);
 	put_be32(hdr + 16, total_raw);
-	put_be32(hdr + 20, (comp == COMP_RAW) ? total_raw : 0u);
+	put_be32(hdr + 20, (wire_comp == 0u) ? total_raw : 0u);
 	put_be32(hdr + 24, (read_tb_low() - t0) / TICKS_PER_US);
-	if (!send_all(sock, hdr, sizeof(hdr)))
-		return false;
+	if (!send_all(sock, hdr, sizeof(hdr))) return false;
 
 	const uint8_t *fb_ptr = (const uint8_t *)(uintptr_t)fb.va;
 	const uint32_t *fb32 = (const uint32_t *)fb_ptr;
-	uint32_t acc_mem_tb = 0, acc_enc_tb = 0, acc_lz4_tb = 0, acc_send_tb = 0;
+	uint32_t acc_mem_tb = 0, acc_enc_tb = 0, acc_comp_tb = 0, acc_send_tb = 0;
 	uint32_t wire_total = 28u;
 	uint32_t oy = 0;
 
 	while (oy < out_h) {
 		uint32_t nrows = out_h - oy;
 		if (nrows > rows_per_strip) nrows = rows_per_strip;
-		uint32_t strip_bytes = nrows * rbytes;
+		uint32_t strip_bytes = (fmt == FMT_YCBCR420)
+			? (out_w * nrows + 2u * ((out_w >> 1) * (nrows >> 1)))
+			: (nrows * rbytes);
 
 		if (use_tiled) {
 			encode_strip_tiled_lut(fb_ptr, fb.macros_per_row, crop_x, crop_y + oy,
 			                       out_w, nrows, fmt, rbytes, g_strip_raw, &acc_mem_tb, &acc_enc_tb);
+		} else if (fmt == FMT_YCBCR420) {
+			uint32_t te0 = read_tb_low();
+			uint32_t hw = out_w >> 1;
+			uint8_t *yp = g_strip_raw;
+			uint8_t *cbp = yp + out_w * nrows;
+			uint8_t *crp = cbp + hw * (nrows >> 1);
+			for (uint32_t r = 0; r < nrows; r += 2u) {
+				encode_ycbcr420_2rows_direct(fb32, fb.macros_per_row, crop_x, crop_y + (oy + r) * scale,
+				                             out_w, scale, yp + r * out_w, yp + (r + 1u) * out_w,
+				                             cbp + (r >> 1) * hw, crp + (r >> 1) * hw);
+			}
+			acc_enc_tb += (read_tb_low() - te0);
 		} else {
 			uint32_t te0 = read_tb_low();
 			for (uint32_t r = 0; r < nrows; r++) {
@@ -669,33 +1062,20 @@ static bool handle_shot(int32_t sock, uint16_t fmt, uint32_t crop_x, uint32_t cr
 			acc_enc_tb += (read_tb_low() - te0);
 		}
 
-		if (comp == COMP_RAW) {
+		if (wire_comp == 0u) {
 			uint32_t ts0 = read_tb_low();
 			if (!send_all(sock, g_strip_raw, strip_bytes)) return false;
 			acc_send_tb += (read_tb_low() - ts0);
 			wire_total += strip_bytes;
 		} else {
-			uint32_t tl0 = read_tb_low();
-			uint32_t clen = lz4t_compress_accel(g_strip_raw, strip_bytes, g_strip_comp, STRIP_RAW_MAX, g_lz4_ht, accel);
-			acc_lz4_tb += (read_tb_low() - tl0);
-			uint32_t ts0 = read_tb_low();
-			uint8_t bhdr[8];
-			put_be32(bhdr, strip_bytes);
-			if (clen > 0 && clen < strip_bytes) {
-				put_be32(bhdr + 4, clen);
-				if (!send_all(sock, bhdr, 8u) || !send_all(sock, g_strip_comp, clen)) return false;
-				wire_total += 8u + clen;
-			} else {
-				put_be32(bhdr + 4, strip_bytes);
-				if (!send_all(sock, bhdr, 8u) || !send_all(sock, g_strip_raw, strip_bytes)) return false;
-				wire_total += 8u + strip_bytes;
-			}
-			acc_send_tb += (read_tb_low() - ts0);
+			if (!send_comp_block(sock, fmt, codec, accel, g_strip_raw, strip_bytes, ext_mode, false,
+			                     &acc_comp_tb, &acc_send_tb, &wire_total))
+				return false;
 		}
 		oy += nrows;
 	}
 	uint32_t total_us = (read_tb_low() - t0) / TICKS_PER_US;
-	if (comp == COMP_LZ4) {
+	if (wire_comp == 1u) {
 		uint8_t end_mark[12];
 		put_be32(end_mark, 0u);
 		put_be32(end_mark + 4, 0u);
@@ -704,17 +1084,206 @@ static bool handle_shot(int32_t sock, uint16_t fmt, uint32_t crop_x, uint32_t cr
 		wire_total += 12u;
 	}
 	g_prof.mem_us = acc_mem_tb / TICKS_PER_US;
+	g_prof.hash_us = 0;
 	g_prof.enc_us = acc_enc_tb / TICKS_PER_US;
-	g_prof.lz4_us = acc_lz4_tb / TICKS_PER_US;
+	g_prof.comp_us = acc_comp_tb / TICKS_PER_US;
 	g_prof.send_us = acc_send_tb / TICKS_PER_US;
 	g_prof.total_us = total_us;
 	g_prof.wire_bytes = wire_total;
 	g_prof.raw_bytes = total_raw;
 	g_prof.fmt = fmt;
+	g_prof.codec = codec;
 	g_prof.w = out_w;
 	g_prof.h = out_h;
 	g_prof.tiled = use_tiled ? 1u : 0u;
 	g_prof.accel = accel;
+	g_prof.ops_skip = 0; g_prof.ops_ref = 0; g_prof.ops_new = 0;
+	g_prof.frame_id = 0; g_prof.dict_gen = g_dict_gen;
+	return true;
+}
+
+/* Tile-stream mode: dirty-tile delta + optional 2048-slot tile dictionary ("QR inverso"). */
+static bool handle_shot_tile(int32_t sock, uint16_t fmt, uint16_t codec, uint32_t accel,
+                             bool use_dirty, bool use_dict, uint32_t client_fid, uint32_t client_gen)
+{
+	uint32_t t0 = read_tb_low();
+	fb_probe_t fb;
+	probe_frontbuffer(&fb);
+	if (!fb.ok) return send_shot_error(sock, 1u);
+
+	uint32_t out_w = fb.width;
+	uint32_t out_h = fb.height;
+	if (fmt == FMT_YCBCR420) {
+		out_w &= ~1u;
+		out_h &= ~1u;
+	}
+	uint32_t tiles_x = (out_w + 31u) >> 5;
+	uint32_t tiles_y = (out_h + 31u) >> 5;
+	uint32_t num_tiles = tiles_x * tiles_y;
+	if (num_tiles == 0 || num_tiles > MAX_TILES)
+		return send_shot_error(sock, 8u);
+
+	uint32_t total_raw = (fmt == FMT_YCBCR420)
+		? (out_w * out_h + 2u * ((out_w >> 1) * (out_h >> 1)))
+		: (row_bytes_for(fmt, out_w) * out_h);
+
+	bool fmt_changed = (fmt != g_sess_fmt || out_w != g_sess_w || out_h != g_sess_h ||
+	                    fb.d1_pitch != g_sess_pitch || 1u != g_sess_scale);
+	bool dict_reset = false;
+	if (fmt_changed || (use_dict && (client_gen == 0u || client_gen != g_dict_gen))) {
+		g_dict_gen++;
+		if (g_dict_gen == 0u) g_dict_gen = 1u;
+		my_memset(g_prev_hash, 0, sizeof(g_prev_hash));
+		my_memset(g_dict_hash, 0, sizeof(g_dict_hash));
+		g_sess_fmt = fmt;
+		g_sess_w = out_w;
+		g_sess_h = out_h;
+		g_sess_pitch = fb.d1_pitch;
+		g_sess_scale = 1u;
+		g_last_frame_id = 0u;
+		dict_reset = true;
+	}
+	bool dirty_valid = use_dirty && !fmt_changed && (client_fid != 0u) && (client_fid == g_last_frame_id);
+	bool dict_active = use_dict;
+
+	g_frame_seq++;
+	if (g_frame_seq == 0u) g_frame_seq = 1u;
+	uint32_t cur_fid = g_frame_seq;
+
+	uint8_t hdr[28];
+	my_memset(hdr, 0, sizeof(hdr));
+	hdr[0] = 'X'; hdr[1] = '3'; hdr[2] = 'S'; hdr[3] = '1';
+	put_be16(hdr + 4, 0u);
+	put_be16(hdr + 6, fmt);
+	put_be16(hdr + 8, (uint16_t)out_w);
+	put_be16(hdr + 10, (uint16_t)out_h);
+	put_be16(hdr + 12, 1u); /* comp=1 so bridge v4 streams blocks blindly */
+	put_be16(hdr + 14, (uint16_t)(1u | (fb.cached ? 2u : 0u) | 4u | 8u | FLAG_EXT_CODEC));
+	put_be32(hdr + 16, total_raw);
+	put_be32(hdr + 20, 0u);
+	put_be32(hdr + 24, (read_tb_low() - t0) / TICKS_PER_US);
+	if (!send_all(sock, hdr, sizeof(hdr))) return false;
+
+	const uint8_t *fb_ptr = (const uint8_t *)(uintptr_t)fb.va;
+	uint32_t acc_mem_tb = 0, acc_enc_tb = 0, acc_comp_tb = 0, acc_send_tb = 0;
+	uint32_t wire_total = 28u;
+	uint32_t ops_len = 0, skip_run = 0;
+	uint32_t cnt_skip = 0, cnt_ref = 0, cnt_new = 0;
+	uint32_t batch_len = 0;
+	uint32_t max_tile_bytes = tile_bytes_for(fmt, 32u, 32u);
+
+	uint32_t ti = 0;
+	for (uint32_t my = 0; my < tiles_y; my++) {
+		uint32_t y0 = my << 5;
+		uint32_t th = out_h - y0;
+		if (th > 32u) th = 32u;
+		for (uint32_t mx = 0; mx < tiles_x; mx++, ti++) {
+			uint32_t x0 = mx << 5;
+			uint32_t tw = out_w - x0;
+			if (tw > 32u) tw = 32u;
+
+			uint32_t tm0 = read_tb_low();
+			uint64_t h = copy_tile_4k_hash(fb_ptr, mx, my, fb.macros_per_row, th);
+			acc_mem_tb += (read_tb_low() - tm0);
+
+			if (dirty_valid && h == g_prev_hash[ti]) {
+				skip_run++;
+				cnt_skip++;
+				if (skip_run == 128u) {
+					g_tile_ops[ops_len++] = 0x7Fu;
+					skip_run = 0u;
+				}
+				continue;
+			}
+			if (skip_run > 0u) {
+				g_tile_ops[ops_len++] = (uint8_t)(skip_run - 1u);
+				skip_run = 0u;
+			}
+
+			uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (DICT_SLOTS - 1u);
+			if (dict_active && g_dict_hash[slot] == h) {
+				g_tile_ops[ops_len++] = (uint8_t)(0x80u | (slot >> 8));
+				g_tile_ops[ops_len++] = (uint8_t)(slot & 0xFFu);
+				g_prev_hash[ti] = h;
+				cnt_ref++;
+				continue;
+			}
+
+			/* NEW tile */
+			g_tile_ops[ops_len++] = (uint8_t)(0xC0u | (slot >> 8));
+			g_tile_ops[ops_len++] = (uint8_t)(slot & 0xFFu);
+			g_prev_hash[ti] = h;
+			if (dict_active) g_dict_hash[slot] = h;
+			cnt_new++;
+
+			if (batch_len + max_tile_bytes > STRIP_RAW_MAX) {
+				if (!send_comp_block(sock, fmt, codec, accel, g_strip_raw, batch_len, true, true,
+				                     &acc_comp_tb, &acc_send_tb, &wire_total))
+					return false;
+				batch_len = 0u;
+			}
+			uint32_t te0 = read_tb_low();
+			uint32_t nb = encode_current_tile(fmt, tw, th, g_strip_raw + batch_len);
+			acc_enc_tb += (read_tb_low() - te0);
+			batch_len += nb;
+		}
+	}
+	if (skip_run > 0u) {
+		g_tile_ops[ops_len++] = (uint8_t)(skip_run - 1u);
+	}
+	if (batch_len > 0u) {
+		if (!send_comp_block(sock, fmt, codec, accel, g_strip_raw, batch_len, true, true,
+		                     &acc_comp_tb, &acc_send_tb, &wire_total))
+			return false;
+	}
+
+	/* Send T4 metadata block */
+	uint8_t meta_hdr[16];
+	meta_hdr[0] = 'T'; meta_hdr[1] = '4';
+	meta_hdr[2] = (uint8_t)codec;
+	meta_hdr[3] = (uint8_t)((use_dirty ? 1u : 0u) | (dict_active ? 2u : 0u) | (dict_reset ? 4u : 0u));
+	put_be32(meta_hdr + 4, g_dict_gen);
+	put_be32(meta_hdr + 8, cur_fid);
+	put_be16(meta_hdr + 12, (uint16_t)num_tiles);
+	put_be16(meta_hdr + 14, (uint16_t)cnt_new);
+
+	uint32_t ts0 = read_tb_low();
+	uint8_t bhdr[8];
+	put_be32(bhdr, BLK_TAG_T4_META | num_tiles);
+	put_be32(bhdr + 4, 16u + ops_len);
+	if (!send_all(sock, bhdr, 8u) || !send_all(sock, meta_hdr, 16u) || !send_all(sock, g_tile_ops, ops_len))
+		return false;
+	wire_total += 8u + 16u + ops_len;
+
+	uint32_t total_us = (read_tb_low() - t0) / TICKS_PER_US;
+	uint8_t end_mark[12];
+	put_be32(end_mark, 0u);
+	put_be32(end_mark + 4, 0u);
+	put_be32(end_mark + 8, total_us);
+	if (!send_all(sock, end_mark, 12u)) return false;
+	acc_send_tb += (read_tb_low() - ts0);
+	wire_total += 12u;
+
+	g_last_frame_id = cur_fid;
+	g_prof.mem_us = acc_mem_tb / TICKS_PER_US;
+	g_prof.hash_us = 0; /* fused inside copy_tile_4k_hash */
+	g_prof.enc_us = acc_enc_tb / TICKS_PER_US;
+	g_prof.comp_us = acc_comp_tb / TICKS_PER_US;
+	g_prof.send_us = acc_send_tb / TICKS_PER_US;
+	g_prof.total_us = total_us;
+	g_prof.wire_bytes = wire_total;
+	g_prof.raw_bytes = total_raw;
+	g_prof.fmt = fmt;
+	g_prof.codec = codec;
+	g_prof.w = out_w;
+	g_prof.h = out_h;
+	g_prof.tiled = 2u;
+	g_prof.accel = accel;
+	g_prof.ops_skip = cnt_skip;
+	g_prof.ops_ref = cnt_ref;
+	g_prof.ops_new = cnt_new;
+	g_prof.frame_id = cur_fid;
+	g_prof.dict_gen = g_dict_gen;
 	return true;
 }
 
@@ -722,17 +1291,52 @@ static bool handle_prof(int32_t sock)
 {
 	strbuf_t sb;
 	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
-	sb_str(&sb, "OK v=3 "); sb_u32(&sb, g_prof.w); sb_str(&sb, "x"); sb_u32(&sb, g_prof.h);
+	sb_str(&sb, "OK v=4 "); sb_u32(&sb, g_prof.w); sb_str(&sb, "x"); sb_u32(&sb, g_prof.h);
 	sb_str(&sb, " fmt="); sb_u32(&sb, g_prof.fmt);
+	sb_str(&sb, " codec="); sb_u32(&sb, g_prof.codec);
 	sb_str(&sb, " tiled="); sb_u32(&sb, g_prof.tiled);
 	sb_str(&sb, " accel="); sb_u32(&sb, g_prof.accel);
 	sb_str(&sb, " mem_us="); sb_u32(&sb, g_prof.mem_us);
 	sb_str(&sb, " enc_us="); sb_u32(&sb, g_prof.enc_us);
-	sb_str(&sb, " lz4_us="); sb_u32(&sb, g_prof.lz4_us);
+	sb_str(&sb, " comp_us="); sb_u32(&sb, g_prof.comp_us);
 	sb_str(&sb, " send_us="); sb_u32(&sb, g_prof.send_us);
 	sb_str(&sb, " total_us="); sb_u32(&sb, g_prof.total_us);
 	sb_str(&sb, " wire="); sb_u32(&sb, g_prof.wire_bytes);
 	sb_str(&sb, " raw="); sb_u32(&sb, g_prof.raw_bytes);
+	sb_str(&sb, " skip="); sb_u32(&sb, g_prof.ops_skip);
+	sb_str(&sb, " ref="); sb_u32(&sb, g_prof.ops_ref);
+	sb_str(&sb, " new="); sb_u32(&sb, g_prof.ops_new);
+	sb_str(&sb, " fid="); sb_u32(&sb, g_prof.frame_id);
+	sb_str(&sb, " dgen="); sb_u32(&sb, g_prof.dict_gen);
+	sb_str(&sb, "\n");
+	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
+}
+
+/* Zero-image STATE probe: reads display regs + WirelessInput360 controller structs directly from RAM. */
+static bool handle_state(int32_t sock)
+{
+	uint32_t t0 = read_tb_low();
+	uint32_t d1_addr = GPU_MMIO_BASE[REG_D1GRPH_ADDR];
+	uint32_t d1_x = GPU_MMIO_BASE[REG_D1GRPH_X_END];
+	uint32_t d1_y = GPU_MMIO_BASE[REG_D1GRPH_Y_END];
+	strbuf_t sb;
+	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
+	sb_str(&sb, "OK v=4 fb="); sb_hex32(&sb, d1_addr);
+	sb_str(&sb, " res="); sb_u32(&sb, d1_x); sb_str(&sb, "x"); sb_u32(&sb, d1_y);
+	sb_str(&sb, " fid="); sb_u32(&sb, g_last_frame_id);
+	sb_str(&sb, " dgen="); sb_u32(&sb, g_dict_gen);
+	if (MmIsAddressValid((const void *)(uintptr_t)WI_SLOT0_ADDR)) {
+		const uint8_t *s0 = (const uint8_t *)(uintptr_t)WI_SLOT0_ADDR;
+		sb_str(&sb, " s0=");
+		for (uint32_t i = 0; i < 20u; i++) sb_hex_byte(&sb, s0[i]);
+	}
+	if (MmIsAddressValid((const void *)(uintptr_t)WI_SLOT1_ADDR)) {
+		const uint8_t *s1 = (const uint8_t *)(uintptr_t)WI_SLOT1_ADDR;
+		sb_str(&sb, " s1=");
+		for (uint32_t i = 0; i < 20u; i++) sb_hex_byte(&sb, s1[i]);
+	}
+	uint32_t dt_us = (read_tb_low() - t0) / TICKS_PER_US;
+	sb_str(&sb, " state_us="); sb_u32(&sb, dt_us);
 	sb_str(&sb, "\n");
 	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
 }
@@ -751,9 +1355,37 @@ static bool handle_bench(int32_t sock)
 		for (uint32_t mx = 0; mx < 40u; mx++)
 			copy_tile_4k(fbp, mx, my, fb.macros_per_row);
 	uint32_t tiles_us = (read_tb_low() - t0) / TICKS_PER_US;
+
+	uint32_t t1 = read_tb_low();
+	uint64_t sink = 0;
+	for (uint32_t my = 0; my < 23u; my++)
+		for (uint32_t mx = 0; mx < 40u; mx++)
+			sink ^= copy_tile_4k_hash(fbp, mx, my, fb.macros_per_row, (my == 22u) ? 16u : 32u);
+	uint32_t hash_us = (read_tb_low() - t1) / TICKS_PER_US;
+
+	/* Micro-bench LZ4 v4 vs RLE on 1st 32x32x20 RGB565 bytes */
+	uint32_t enc_len = 0;
+	for (uint32_t mx = 0; mx < 20u; mx++) {
+		copy_tile_4k(fbp, mx, 10u, fb.macros_per_row);
+		enc_len += encode_current_tile(FMT_RGB565, 32u, 32u, g_strip_raw + enc_len);
+	}
+	uint32_t tl0 = read_tb_low();
+	uint32_t lz4_sz = lz4t_compress_epoch(g_strip_raw, enc_len, g_strip_comp, STRIP_RAW_MAX, &g_lz4_st, 3u);
+	uint32_t lz4_us = (read_tb_low() - tl0) / TICKS_PER_US;
+	uint32_t tr0 = read_tb_low();
+	uint32_t rle_sz = rlet_compress_elem(g_strip_raw, enc_len, g_strip_comp, STRIP_RAW_MAX, 2u);
+	uint32_t rle_us = (read_tb_low() - tr0) / TICKS_PER_US;
+
 	strbuf_t sb;
 	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
-	sb_str(&sb, "OK v=3 tiles_920_dcbt_us="); sb_u32(&sb, tiles_us);
+	sb_str(&sb, "OK v=4 tiles_920_dcbt_us="); sb_u32(&sb, tiles_us);
+	sb_str(&sb, " tiles_920_hash_us="); sb_u32(&sb, hash_us);
+	sb_str(&sb, " hash_lo="); sb_hex32(&sb, (uint32_t)sink);
+	sb_str(&sb, " mb_raw="); sb_u32(&sb, enc_len);
+	sb_str(&sb, " mb_lz4_sz="); sb_u32(&sb, lz4_sz);
+	sb_str(&sb, " mb_lz4_us="); sb_u32(&sb, lz4_us);
+	sb_str(&sb, " mb_rle_sz="); sb_u32(&sb, rle_sz);
+	sb_str(&sb, " mb_rle_us="); sb_u32(&sb, rle_us);
 	sb_str(&sb, "\n");
 	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
 }
@@ -762,27 +1394,18 @@ static bool handle_info(int32_t sock)
 {
 	fb_probe_t fb;
 	probe_frontbuffer(&fb);
-	DISPLAY_INFO di; my_memset(&di, 0, sizeof(di)); VdGetCurrentDisplayInformation(&di);
-	VIDEO_MODE vm; my_memset(&vm, 0, sizeof(vm)); VdQueryVideoMode(&vm);
-
 	strbuf_t sb;
 	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
-	sb_str(&sb, "OK v=3 d1_en="); sb_hex32(&sb, fb.d1_en);
-	sb_str(&sb, " d1_ctl="); sb_hex32(&sb, fb.d1_ctl);
+	sb_str(&sb, "OK v=4 d1_en="); sb_hex32(&sb, fb.d1_en);
 	sb_str(&sb, " d1_addr="); sb_hex32(&sb, fb.d1_addr);
 	sb_str(&sb, " d1_pitch="); sb_u32(&sb, fb.d1_pitch);
 	sb_str(&sb, " d1_xend="); sb_u32(&sb, fb.d1_xend);
 	sb_str(&sb, " d1_yend="); sb_u32(&sb, fb.d1_yend);
-	sb_str(&sb, " va_c0="); sb_u32(&sb, fb.va_c0_ok);
-	sb_str(&sb, " va_e0="); sb_u32(&sb, fb.va_e0_ok);
 	sb_str(&sb, " fb_va="); sb_hex32(&sb, fb.va);
 	sb_str(&sb, " fb_ok="); sb_u32(&sb, fb.ok ? 1u : 0u);
-	sb_str(&sb, " lut_last="); sb_u32(&sb, g_tile_lut[1023]);
-	if (fb.ok) {
-		const uint8_t *p = (const uint8_t *)(uintptr_t)fb.va;
-		sb_str(&sb, " dump64=");
-		for (uint32_t i = 0; i < 64u; i++) sb_hex_byte(&sb, p[i]);
-	}
+	sb_str(&sb, " dict_slots="); sb_u32(&sb, DICT_SLOTS);
+	sb_str(&sb, " dgen="); sb_u32(&sb, g_dict_gen);
+	sb_str(&sb, " fid="); sb_u32(&sb, g_last_frame_id);
 	sb_str(&sb, "\n");
 	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
 }
@@ -795,40 +1418,77 @@ static bool handle_client(int32_t sock, bool *want_unload)
 	(void)NetDll_ioctlsocket(XNCALLER_SYSAPP, sock, FIONBIO_CMD, &zero);
 
 	while (recv_line(sock, g_req_buf, REQ_BUF_MAX)) {
-		char *toks[10];
-		uint32_t nt = tokenize(g_req_buf, toks, 10u);
+		char *toks[12];
+		uint32_t nt = tokenize(g_req_buf, toks, 12u);
 		if (nt == 0) continue;
 		if (my_streq(toks[0], "PING")) {
-			static const char msg[] = "OK x360shot v3\n";
+			static const char msg[] = "OK x360shot v4\n";
 			if (!send_all(sock, (const uint8_t *)msg, sizeof(msg) - 1u)) break;
 		} else if (my_streq(toks[0], "INFO")) {
 			if (!handle_info(sock)) break;
 		} else if (my_streq(toks[0], "PROF")) {
 			if (!handle_prof(sock)) break;
+		} else if (my_streq(toks[0], "STATE")) {
+			if (!handle_state(sock)) break;
 		} else if (my_streq(toks[0], "BENCH")) {
 			if (!handle_bench(sock)) break;
+		} else if (my_streq(toks[0], "RESET")) {
+			g_dict_gen++; if (g_dict_gen == 0u) g_dict_gen = 1u;
+			g_last_frame_id = 0u;
+			my_memset(g_prev_hash, 0, sizeof(g_prev_hash));
+			my_memset(g_dict_hash, 0, sizeof(g_dict_hash));
+			static const char msg[] = "OK RESET\n";
+			if (!send_all(sock, (const uint8_t *)msg, sizeof(msg) - 1u)) break;
 		} else if (my_streq(toks[0], "UNLOAD")) {
 			static const char msg[] = "OK BYE\n";
 			(void)send_all(sock, (const uint8_t *)msg, sizeof(msg) - 1u);
 			*want_unload = true;
 			return true;
 		} else if (my_streq(toks[0], "SHOT") && nt >= 2u) {
+			/* Legacy v3 presets (for direct v3 vs v4 apples-to-apples) */
 			if (my_streq(toks[1], "nav")) {
-				if (!handle_shot(sock, FMT_RGB332, 0, 0, 0, 0, 4u, COMP_LZ4, 1u)) break;
+				if (!handle_shot_strip(sock, FMT_RGB332, 0, 0, 0, 0, 4u, COMP_LZ4, 1u, false)) break;
 			} else if (my_streq(toks[1], "navg")) {
-				if (!handle_shot(sock, FMT_GRAY4, 0, 0, 0, 0, 4u, COMP_LZ4, 1u)) break;
+				if (!handle_shot_strip(sock, FMT_GRAY4, 0, 0, 0, 0, 4u, COMP_LZ4, 1u, false)) break;
 			} else if (my_streq(toks[1], "std")) {
-				if (!handle_shot(sock, FMT_RGB565, 0, 0, 0, 0, 2u, COMP_LZ4, 2u)) break;
+				if (!handle_shot_strip(sock, FMT_RGB565, 0, 0, 0, 0, 2u, COMP_LZ4, 2u, false)) break;
 			} else if (my_streq(toks[1], "stdd")) {
-				if (!handle_shot(sock, FMT_RGB565, 0, 0, 0, 0, 2u, COMP_LZ4, 1u)) break;
+				if (!handle_shot_strip(sock, FMT_RGB565, 0, 0, 0, 0, 2u, COMP_LZ4, 1u, false)) break;
 			} else if (my_streq(toks[1], "hd")) {
-				if (!handle_shot(sock, FMT_RGB565, 0, 0, 0, 0, 1u, COMP_LZ4, 2u)) break;
+				if (!handle_shot_strip(sock, FMT_RGB565, 0, 0, 0, 0, 1u, COMP_LZ4, 2u, false)) break;
 			} else if (my_streq(toks[1], "hd_fast")) {
-				if (!handle_shot(sock, FMT_RGB565, 0, 0, 0, 0, 1u, COMP_LZ4, 3u)) break;
+				if (!handle_shot_strip(sock, FMT_RGB565, 0, 0, 0, 0, 1u, COMP_LZ4, 3u, false)) break;
 			} else if (my_streq(toks[1], "raw")) {
-				if (!handle_shot(sock, FMT_BGR888, 0, 0, 0, 0, 1u, COMP_LZ4, 2u)) break;
+				if (!handle_shot_strip(sock, FMT_BGR888, 0, 0, 0, 0, 1u, COMP_LZ4, 2u, false)) break;
 			} else if (my_streq(toks[1], "raw_fast")) {
-				if (!handle_shot(sock, FMT_BGR888, 0, 0, 0, 0, 1u, COMP_LZ4, 3u)) break;
+				if (!handle_shot_strip(sock, FMT_BGR888, 0, 0, 0, 0, 1u, COMP_LZ4, 3u, false)) break;
+			} else if (my_streq(toks[1], "yuv")) {
+				if (!handle_shot_strip(sock, FMT_YCBCR420, 0, 0, 0, 0, 1u, COMP_LZ4, 3u, true)) break;
+			} else if (my_streq(toks[1], "yuv_rle")) {
+				if (!handle_shot_strip(sock, FMT_YCBCR420, 0, 0, 0, 0, 1u, COMP_RLE, 1u, true)) break;
+			} else if (my_streq(toks[1], "yuv_raw")) {
+				if (!handle_shot_strip(sock, FMT_YCBCR420, 0, 0, 0, 0, 1u, COMP_RAW, 1u, true)) break;
+			} else if (my_streq(toks[1], "full") && nt >= 6u) {
+				/* SHOT full <fmt> <scale> <codec> <accel> */
+				uint16_t fmt = parse_fmt(toks[2]);
+				uint32_t sc = 1u, ac = 3u;
+				int co = parse_codec(toks[4]);
+				if (!fmt || co < 0 || !parse_u32(toks[3], &sc) || !parse_u32(toks[5], &ac)) {
+					if (!send_shot_error(sock, 9u)) break;
+					continue;
+				}
+				if (!handle_shot_strip(sock, fmt, 0, 0, 0, 0, sc, (uint16_t)co, ac, true)) break;
+			} else if (my_streq(toks[1], "tile") && nt >= 9u) {
+				/* SHOT tile <fmt> <codec> <accel> <dirty:0|1> <dict:0|1> <client_fid> <client_gen> */
+				uint16_t fmt = parse_fmt(toks[2]);
+				int co = parse_codec(toks[3]);
+				uint32_t ac = 3u, dirty = 0u, dict = 0u, cfid = 0u, cgen = 0u;
+				if (!fmt || co < 0 || !parse_u32(toks[4], &ac) || !parse_u32(toks[5], &dirty) ||
+				    !parse_u32(toks[6], &dict) || !parse_u32(toks[7], &cfid) || !parse_u32(toks[8], &cgen)) {
+					if (!send_shot_error(sock, 10u)) break;
+					continue;
+				}
+				if (!handle_shot_tile(sock, fmt, (uint16_t)co, ac, dirty != 0u, dict != 0u, cfid, cgen)) break;
 			} else if (my_streq(toks[1], "crop") && nt >= 6u) {
 				uint32_t cx = 0, cy = 0, cw = 0, ch = 0, sc = 1u;
 				uint16_t fmt = FMT_BGR888;
@@ -843,7 +1503,7 @@ static bool handle_client(int32_t sock, bool *want_unload)
 					fmt = pf;
 				}
 				if (nt >= 8u && !parse_u32(toks[7], &sc)) sc = 1u;
-				if (!handle_shot(sock, fmt, cx, cy, cw, ch, sc, COMP_LZ4, 2u)) break;
+				if (!handle_shot_strip(sock, fmt, cx, cy, cw, ch, sc, COMP_LZ4, 2u, false)) break;
 			} else if (my_streq(toks[1], "custom") && nt >= 9u) {
 				uint16_t fmt = parse_fmt(toks[2]);
 				uint32_t cx = 0, cy = 0, cw = 0, ch = 0, sc = 1u, co = 1u, ac = 2u;
@@ -854,7 +1514,7 @@ static bool handle_client(int32_t sock, bool *want_unload)
 					continue;
 				}
 				if (nt >= 10u && !parse_u32(toks[9], &ac)) ac = 2u;
-				if (!handle_shot(sock, fmt, cx, cy, cw, ch, sc, (uint16_t)(co ? COMP_LZ4 : COMP_RAW), ac))
+				if (!handle_shot_strip(sock, fmt, cx, cy, cw, ch, sc, (uint16_t)(co ? COMP_LZ4 : COMP_RAW), ac, false))
 					break;
 			} else {
 				if (!send_shot_error(sock, 7u)) break;
@@ -872,24 +1532,21 @@ void plugin_main(HANDLE module)
 	(void)module;
 	xsdk_plugin_log_open(LOG_PATH);
 	init_tile_lut();
-	xsdk_plugin_log("x360shot v3: starting (LUT ready, port %u)", (unsigned)LISTEN_PORT);
+	my_memset(&g_lz4_st, 0, sizeof(g_lz4_st));
+	xsdk_plugin_log("x360shot v4: starting (LUT+LZ4v4+RLE+YUV420+DIRTY+DICT, port %u)", (unsigned)LISTEN_PORT);
 
 	for (;;) {
 		if (file_exists(UNLOAD_SENTINEL_PATH)) {
-			xsdk_plugin_log("x360shot v3: unload sentinel seen before net init");
+			xsdk_plugin_log("x360shot v4: unload sentinel seen before net init");
 			return;
 		}
 		int32_t werr = NetDll_WSAStartup(XNCALLER_SYSAPP, WINSOCK_VER, g_wsadata);
 		if (werr == 0) break;
-		xsdk_plugin_log("x360shot v3: WSAStartup=%d, retrying", (int)werr);
 		sleep_ms(500u);
 	}
 
 	int32_t srv = NetDll_socket(XNCALLER_SYSAPP, AF_INET, SOCK_STREAM, IPPROTO_TCP);
-	if (srv == INVALID_SOCK) {
-		xsdk_plugin_log("x360shot v3: socket failed err=%d", (int)NetDll_WSAGetLastError());
-		return;
-	}
+	if (srv == INVALID_SOCK) return;
 	const uint32_t one = 1u;
 	(void)NetDll_setsockopt(XNCALLER_SYSAPP, srv, SOL_SOCKET, SO_MARKINSECURE, &one, sizeof(one));
 	(void)NetDll_setsockopt(XNCALLER_SYSAPP, srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -901,19 +1558,16 @@ void plugin_main(HANDLE module)
 	addr.sin_addr = 0u;
 
 	if (NetDll_bind(XNCALLER_SYSAPP, srv, &addr, sizeof(addr)) != 0) {
-		xsdk_plugin_log("x360shot v3: bind failed err=%d", (int)NetDll_WSAGetLastError());
 		(void)NetDll_closesocket(XNCALLER_SYSAPP, srv);
 		return;
 	}
 	if (NetDll_listen(XNCALLER_SYSAPP, srv, 2) != 0) {
-		xsdk_plugin_log("x360shot v3: listen failed err=%d", (int)NetDll_WSAGetLastError());
 		(void)NetDll_closesocket(XNCALLER_SYSAPP, srv);
 		return;
 	}
 	uint32_t nb = 1u;
 	(void)NetDll_ioctlsocket(XNCALLER_SYSAPP, srv, FIONBIO_CMD, &nb);
-
-	xsdk_plugin_log("x360shot v3: listening on 0.0.0.0:%u", (unsigned)LISTEN_PORT);
+	xsdk_plugin_log("x360shot v4: listening on 0.0.0.0:%u", (unsigned)LISTEN_PORT);
 
 	bool want_unload = false;
 	uint32_t idle_ticks = 0;
@@ -931,12 +1585,9 @@ void plugin_main(HANDLE module)
 		idle_ticks++;
 		if (idle_ticks >= 20u) {
 			idle_ticks = 0;
-			if (file_exists(UNLOAD_SENTINEL_PATH)) {
-				xsdk_plugin_log("x360shot v3: unload sentinel detected");
-				want_unload = true;
-			}
+			if (file_exists(UNLOAD_SENTINEL_PATH)) want_unload = true;
 		}
 	}
 	(void)NetDll_closesocket(XNCALLER_SYSAPP, srv);
-	xsdk_plugin_log("x360shot v3: unloading cleanly");
+	xsdk_plugin_log("x360shot v4: unloading cleanly");
 }
