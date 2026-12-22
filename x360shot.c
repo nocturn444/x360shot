@@ -115,6 +115,7 @@ typedef struct {
 	uint32_t ops_new;
 	uint32_t frame_id;
 	uint32_t dict_gen;
+	uint32_t fb_flips;
 } shot_prof_t;
 
 /* Static BSS (~200 KiB total — keeps plugin well under 0x91580000 limit). */
@@ -1031,8 +1032,11 @@ static bool handle_shot_strip(int32_t sock, uint16_t fmt, uint32_t crop_x, uint3
 	uint32_t acc_mem_tb = 0, acc_enc_tb = 0, acc_comp_tb = 0, acc_send_tb = 0;
 	uint32_t wire_total = 28u;
 	uint32_t oy = 0;
+	uint32_t last_d1 = fb.d1_addr, fb_flips = 0u;
 
 	while (oy < out_h) {
+		uint32_t cur_d1 = GPU_MMIO_BASE[REG_D1GRPH_ADDR];
+		if (cur_d1 != last_d1) { fb_flips++; last_d1 = cur_d1; }
 		uint32_t nrows = out_h - oy;
 		if (nrows > rows_per_strip) nrows = rows_per_strip;
 		uint32_t strip_bytes = (fmt == FMT_YCBCR420)
@@ -1075,6 +1079,10 @@ static bool handle_shot_strip(int32_t sock, uint16_t fmt, uint32_t crop_x, uint3
 		}
 		oy += nrows;
 	}
+	{
+		uint32_t cur_d1 = GPU_MMIO_BASE[REG_D1GRPH_ADDR];
+		if (cur_d1 != last_d1) fb_flips++;
+	}
 	uint32_t total_us = (read_tb_low() - t0) / TICKS_PER_US;
 	if (wire_comp == 1u) {
 		uint8_t end_mark[12];
@@ -1100,6 +1108,7 @@ static bool handle_shot_strip(int32_t sock, uint16_t fmt, uint32_t crop_x, uint3
 	g_prof.accel = accel;
 	g_prof.ops_skip = 0; g_prof.ops_ref = 0; g_prof.ops_new = 0;
 	g_prof.frame_id = 0; g_prof.dict_gen = g_dict_gen;
+	g_prof.fb_flips = fb_flips;
 	return true;
 }
 
@@ -1186,6 +1195,12 @@ static bool handle_shot_tile(int32_t sock, uint16_t fmt, uint16_t codec, uint32_
 			uint32_t tm0 = read_tb_low();
 			uint64_t h = copy_tile_4k_hash(fb_ptr, mx, my, fb.macros_per_row, th);
 			acc_mem_tb += (read_tb_low() - tm0);
+			{
+				static uint32_t s_last_d1 = 0u;
+				uint32_t cur_d1 = GPU_MMIO_BASE[REG_D1GRPH_ADDR];
+				if (ti == 0u) { s_last_d1 = fb.d1_addr; g_prof.fb_flips = 0u; }
+				if (cur_d1 != s_last_d1) { g_prof.fb_flips++; s_last_d1 = cur_d1; }
+			}
 
 			if (dirty_valid && h == g_prev_hash[ti]) {
 				skip_run++;
@@ -1288,11 +1303,61 @@ static bool handle_shot_tile(int32_t sock, uint16_t fmt, uint16_t codec, uint32_
 	return true;
 }
 
+static bool handle_fps(int32_t sock, uint32_t dur_ms)
+{
+	if (dur_ms < 200u) dur_ms = 200u;
+	if (dur_ms > 5000u) dur_ms = 5000u;
+	uint32_t t_start = read_tb_low();
+	uint32_t target_ticks = dur_ms * 1000u * TICKS_PER_US;
+	uint32_t last_d1 = GPU_MMIO_BASE[REG_D1GRPH_ADDR];
+	uint32_t last_flip_tb = t_start;
+	uint32_t flips = 0u, min_dt = 0xFFFFFFFFu, max_dt = 0u;
+	uint32_t last_pkt = 0u, first_pkt = 0u;
+	bool pkt_ok = MmIsAddressValid((const void *)(uintptr_t)(WI_SLOT1_ADDR + 12u));
+	if (pkt_ok) {
+		const uint8_t *p = (const uint8_t *)(uintptr_t)(WI_SLOT1_ADDR + 12u);
+		first_pkt = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+		last_pkt = first_pkt;
+	}
+	while ((read_tb_low() - t_start) < target_ticks) {
+		uint32_t cur = GPU_MMIO_BASE[REG_D1GRPH_ADDR];
+		uint32_t now = read_tb_low();
+		if (cur != last_d1) {
+			uint32_t dt = (now - last_flip_tb) / TICKS_PER_US;
+			if (flips > 0u) {
+				if (dt < min_dt) min_dt = dt;
+				if (dt > max_dt) max_dt = dt;
+			}
+			last_flip_tb = now;
+			last_d1 = cur;
+			flips++;
+		}
+		sleep_ms(1u);
+	}
+	if (pkt_ok) {
+		const uint8_t *p = (const uint8_t *)(uintptr_t)(WI_SLOT1_ADDR + 12u);
+		last_pkt = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+	}
+	uint32_t elapsed_us = (read_tb_low() - t_start) / TICKS_PER_US;
+	uint32_t fps_x10 = (elapsed_us > 0u) ? (uint32_t)(((uint64_t)flips * 10000000ULL) / elapsed_us) : 0u;
+	if (flips <= 1u) min_dt = 0u;
+	strbuf_t sb;
+	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
+	sb_str(&sb, "OK v=4c ms="); sb_u32(&sb, elapsed_us / 1000u);
+	sb_str(&sb, " flips="); sb_u32(&sb, flips);
+	sb_str(&sb, " fps_x10="); sb_u32(&sb, fps_x10);
+	sb_str(&sb, " min_us="); sb_u32(&sb, min_dt);
+	sb_str(&sb, " max_us="); sb_u32(&sb, max_dt);
+	sb_str(&sb, " p1_dpkt="); sb_u32(&sb, last_pkt - first_pkt);
+	sb_str(&sb, "\n");
+	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
+}
+
 static bool handle_prof(int32_t sock)
 {
 	strbuf_t sb;
 	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
-	sb_str(&sb, "OK v=4 "); sb_u32(&sb, g_prof.w); sb_str(&sb, "x"); sb_u32(&sb, g_prof.h);
+	sb_str(&sb, "OK v=4c "); sb_u32(&sb, g_prof.w); sb_str(&sb, "x"); sb_u32(&sb, g_prof.h);
 	sb_str(&sb, " fmt="); sb_u32(&sb, g_prof.fmt);
 	sb_str(&sb, " codec="); sb_u32(&sb, g_prof.codec);
 	sb_str(&sb, " tiled="); sb_u32(&sb, g_prof.tiled);
@@ -1309,6 +1374,7 @@ static bool handle_prof(int32_t sock)
 	sb_str(&sb, " new="); sb_u32(&sb, g_prof.ops_new);
 	sb_str(&sb, " fid="); sb_u32(&sb, g_prof.frame_id);
 	sb_str(&sb, " dgen="); sb_u32(&sb, g_prof.dict_gen);
+	sb_str(&sb, " flips="); sb_u32(&sb, g_prof.fb_flips);
 	sb_str(&sb, "\n");
 	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
 }
@@ -1425,7 +1491,7 @@ static bool handle_client(int32_t sock, bool *want_unload)
 		uint32_t nt = tokenize(g_req_buf, toks, 12u);
 		if (nt == 0) continue;
 		if (my_streq(toks[0], "PING")) {
-			static const char msg[] = "OK x360shot v4\n";
+			static const char msg[] = "OK x360shot v4c\n";
 			if (!send_all(sock, (const uint8_t *)msg, sizeof(msg) - 1u)) break;
 		} else if (my_streq(toks[0], "INFO")) {
 			if (!handle_info(sock)) break;
@@ -1433,6 +1499,10 @@ static bool handle_client(int32_t sock, bool *want_unload)
 			if (!handle_prof(sock)) break;
 		} else if (my_streq(toks[0], "STATE")) {
 			if (!handle_state(sock)) break;
+		} else if (my_streq(toks[0], "FPS")) {
+			uint32_t ms = 2000u;
+			if (nt >= 2u && !parse_u32(toks[1], &ms)) ms = 2000u;
+			if (!handle_fps(sock, ms)) break;
 		} else if (my_streq(toks[0], "BENCH")) {
 			if (!handle_bench(sock)) break;
 		} else if (my_streq(toks[0], "RESET")) {
