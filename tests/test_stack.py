@@ -20,7 +20,16 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
-from perception import compute_dhash, crop_local_image, hamming64, parse_grid_crop, render_vlm_image
+from perception import (
+    SessionTracker,
+    _atomic_save_png,
+    compute_dhash,
+    crop_local_image,
+    hamming64,
+    parse_grid_crop,
+    parse_target_point,
+    render_vlm_image,
+)
 from xbox_agent import BridgeClient, XboxAgent, parse_macro_steps
 from xbox_daemon import send_rpc
 
@@ -55,11 +64,19 @@ def _make_x3s1_full_rgb565_raw(w: int, h: int, color_rgb: tuple[int, int, int], 
     return bytes(out)
 
 
-def _make_x3s1_gray4_raw(w: int, h: int, level_0_15: int, pattern: int = 0) -> bytes:
+def _make_x3s1_gray4_raw(w: int, h: int, level_0_15: int, pattern: int = 0, box=None) -> bytes:
     """Build a valid X3S1 ext_codec ('U') gray4 stream (used by v4d LAN probe)."""
     rb = (w + 1) >> 1
     bval = ((level_0_15 & 0xF) << 4) | (level_0_15 & 0xF)
     raw = bytearray([bval] * (rb * h))
+    if box is not None:
+        x0, y0, x1, y1, lvl = box
+        box_b = ((lvl & 0xF) << 4) | (lvl & 0xF)
+        bx0 = max(0, x0 >> 1)
+        bx1 = min(rb, (x1 + 1) >> 1)
+        for y in range(max(0, y0), min(h, y1)):
+            off = y * rb
+            raw[off + bx0:off + bx1] = bytes([box_b] * max(0, bx1 - bx0))
     if pattern:
         for i in range(0, min(len(raw), 1200), 3):
             raw[i] = ((pattern & 0xF) << 4) | ((pattern + 3) & 0xF)
@@ -69,6 +86,99 @@ def _make_x3s1_gray4_raw(w: int, h: int, level_0_15: int, pattern: int = 0) -> b
     out.extend(struct.pack(">II", (ord("U") << 24) | len(raw_b), len(raw_b)))
     out.extend(raw_b)
     out.extend(struct.pack(">III", 0, 0, 1200))
+    return bytes(out)
+
+
+def _make_x3s1_rgb332_raw(w: int, h: int, bg_val: int, sprite_box=None, sprite_val: int = 0xFC) -> bytes:
+    """Build a valid X3S1 ext_codec ('U') rgb332 stream (used by goto tracker)."""
+    raw = bytearray([bg_val & 0xFF] * (w * h))
+    if sprite_box is not None:
+        x0, y0, x1, y1 = sprite_box
+        cx0 = max(0, min(w, int(x0)))
+        cx1 = max(0, min(w, int(x1)))
+        sv = sprite_val & 0xFF
+        for y in range(max(0, int(y0)), min(h, int(y1))):
+            off = y * w
+            raw[off + cx0:off + cx1] = bytes([sv] * max(0, cx1 - cx0))
+    raw_b = bytes(raw)
+    hdr = b"X3S1" + struct.pack(">HHHHHHIII", 0, 3, w, h, 1, 0x001F, len(raw_b), 0, 600)
+    out = bytearray(hdr)
+    out.extend(struct.pack(">II", (ord("U") << 24) | len(raw_b), len(raw_b)))
+    out.extend(raw_b)
+    out.extend(struct.pack(">III", 0, 0, 1500))
+    return bytes(out)
+
+
+def _make_x3s1_ycbcr420_raw(w: int = 640, h: int = 360, y_val: int = 128, cb_val: int = 128, cr_val: int = 128) -> bytes:
+    """Build a valid X3S1 planar YCbCr 4:2:0 stream matching x360shot.c (flags=0x001B, 68-row strips)."""
+    rbytes_avg = (w * 3) >> 1
+    rps = (65536 // rbytes_avg) & ~1
+    strips = []
+    raw_total = 0
+    oy = 0
+    while oy < h:
+        nr = min(rps, h - oy)
+        c_bytes = (w >> 1) * (nr >> 1)
+        sb = bytes([y_val]) * (w * nr) + bytes([cb_val]) * c_bytes + bytes([cr_val]) * c_bytes
+        strips.append(sb)
+        raw_total += len(sb)
+        oy += nr
+    # flags=0x001B keeps bit 2 (0x04) cleared so client uses 68-row strips (68*5 + 20 = 360).
+    hdr = b"X3S1" + struct.pack(">HHHHHHIII", 0, 7, w, h, 1, 0x001B, raw_total, 0, 1000)
+    out = bytearray(hdr)
+    for sb in strips:
+        out.extend(struct.pack(">II", (ord("U") << 24) | len(sb), len(sb)))
+        out.extend(sb)
+    out.extend(struct.pack(">III", 0, 0, 4000))
+    return bytes(out)
+
+
+def _make_x3s1_bgr888_raw(w: int, h: int, bgr: tuple[int, int, int] = (200, 120, 40)) -> bytes:
+    """Build a valid X3S1 ext_codec ('U') bgr888 crop stream."""
+    raw_b = bytes(bgr) * (w * h)
+    hdr = b"X3S1" + struct.pack(">HHHHHHIII", 0, 5, w, h, 1, 0x001F, len(raw_b), 0, 400)
+    out = bytearray(hdr)
+    pos = 0
+    while pos < len(raw_b):
+        chunk = raw_b[pos:pos + 65536]
+        out.extend(struct.pack(">II", (ord("U") << 24) | len(chunk), len(chunk)))
+        out.extend(chunk)
+        pos += len(chunk)
+    out.extend(struct.pack(">III", 0, 0, 900))
+    return bytes(out)
+
+
+def _make_x3s1_t4_low_reuse_rgb565(w: int = 1280, h: int = 720, fid: int = 2, dgen: int = 1) -> bytes:
+    """Build a valid X3S1 T4 tile stream with 0% reuse and dict_reset=0 to trigger full_fast fallback."""
+    tiles_x = (w + 31) >> 5
+    tiles_y = (h + 31) >> 5
+    num_tiles = tiles_x * tiles_y
+    ops = bytearray()
+    batch = bytearray()
+    px = struct.pack(">H", ((80 & 0xF8) << 8) | ((140 & 0xFC) << 3) | (220 >> 3))
+    for ti in range(num_tiles):
+        mx = ti % tiles_x
+        my = ti // tiles_x
+        tw = min(32, w - mx * 32)
+        th = min(32, h - my * 32)
+        slot = ti & 0x7FF
+        ops.append(0xC0 | ((slot >> 8) & 0x07))
+        ops.append(slot & 0xFF)
+        batch.extend(px * (tw * th))
+    # codec_id=0 (raw), tflags=0x02 (use_dict=1, dict_reset=0)
+    t4 = b"T4" + struct.pack(">BBIIHH", 0, 0x02, dgen, fid, num_tiles, num_tiles) + bytes(ops)
+    raw_b = bytes(batch)
+    hdr = b"X3S1" + struct.pack(">HHHHHHIII", 0, 4, w, h, 1, 0x001F, len(raw_b), 0, 1200)
+    out = bytearray(hdr)
+    pos = 0
+    while pos < len(raw_b):
+        chunk = raw_b[pos:pos + 65536]
+        out.extend(struct.pack(">II", (ord("N") << 24) | len(chunk), len(chunk)))
+        out.extend(chunk)
+        pos += len(chunk)
+    out.extend(struct.pack(">II", (ord("T") << 24) | len(t4), len(t4)))
+    out.extend(t4)
+    out.extend(struct.pack(">III", 0, 0, 6000))
     return bytes(out)
 
 
@@ -84,6 +194,18 @@ class MockXboxServers:
         self.probe_seq = []  # optional scripted list of (pct_x10, luma, hash_hex, gray4_level, gray4_pat)
         self.screen_color = (40, 80, 160)
         self.screen_box = (100, 100, 260, 220, 240, 220, 40)
+        # Extended simulation state for focus_click, goto, CRT full_fast
+        self.focus_pos = None          # [x, y] in 1280x720 when simulating UI focus movement
+        self.focus_step = (160, 144)
+        self.last_focus_bbox = None
+        self.focus_press_reports = []
+        self.slime_pos = [30, 45]      # [x, y] in 160x90 rgb332 grid
+        self.slime_step = 4            # grid px per rgb332 frame while direction held
+        self.active_hat = 8            # 0=up,2=right,4=down,6=left,8=neutral
+        self.rgb332_black = False
+        self.rgb332_room_change_after = None
+        self.tile_low_reuse = False
+        self._tile_fid = 1
         self.stop_evt = threading.Event()
         self.xbdm_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.xbdm_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -103,6 +225,34 @@ class MockXboxServers:
         self._t2 = threading.Thread(target=self._xshot_loop, daemon=True)
         self._t1.start()
         self._t2.start()
+
+    def _apply_hat_report(self, report_hex: str):
+        if len(report_hex) < 12:
+            return
+        try:
+            b5 = int(report_hex[10:12], 16)
+        except ValueError:
+            return
+        hat = b5 & 0x0F
+        self.active_hat = hat
+        if self.focus_pos is not None and hat in (0, 2, 4, 6):
+            ox, oy = self.focus_pos
+            sx, sy = self.focus_step
+            nx, ny = ox, oy
+            if hat == 0:
+                ny = max(72, oy - sy)
+            elif hat == 2:
+                nx = min(1200, ox + sx)
+            elif hat == 4:
+                ny = min(648, oy + sy)
+            elif hat == 6:
+                nx = max(80, ox - sx)
+            self.focus_pos = [nx, ny]
+            bx0 = max(0, min(ox, nx) - 40)
+            by0 = max(0, min(oy, ny) - 32)
+            bx1 = min(1280, max(ox, nx) + 40)
+            by1 = min(720, max(oy, ny) + 32)
+            self.last_focus_bbox = [bx0, by0, bx1, by1]
 
     def close(self):
         self.stop_evt.set()
@@ -135,6 +285,10 @@ class MockXboxServers:
                     break
                 if cmd.startswith("setmem"):
                     self.pkt[1] += 3
+                    parts = dict(p.split("=", 1) for p in cmd.split() if "=" in p)
+                    data_hex = parts.get("data", "")
+                    if data_hex:
+                        self._apply_hat_report(data_hex)
                     conn.sendall(b"200- setmem ok\r\n")
                 elif cmd.startswith("dirlist"):
                     conn.sendall(b"202- multiline\r\nname=\"rooms_demo\" directory\r\n.\r\n")
@@ -191,12 +345,19 @@ class MockXboxServers:
                         slot = int(toks[1])
                         self.reports[slot] = toks[2]
                         self.pkt[slot] += 1
+                        if len(toks[2]) >= 12:
+                            try:
+                                self.active_hat = int(toks[2][10:12], 16) & 0x0F
+                            except ValueError:
+                                pass
                         conn.sendall(f"OK v=5 slot={slot} pkt={self.pkt[slot]}\n".encode())
                 elif toks[0] == "PRESS":
                     if not self.v5_mode:
                         conn.sendall(b"ERR UNKNOWN\n")
                     else:
                         slot = int(toks[1])
+                        self.focus_press_reports.append(toks[2])
+                        self._apply_hat_report(toks[2])
                         min_pkts = max(1, int(toks[3]))
                         self.pkt[slot] += min_pkts + 1
                         conn.sendall(f"OK v=5 slot={slot} dpkt={min_pkts + 1} hold_dpkt={min_pkts} hold_ms=45 flips=2\n".encode())
@@ -207,26 +368,59 @@ class MockXboxServers:
                         first = 1 if (len(toks) > 1 and toks[1] == "reset") else 0
                         if self.probe_seq:
                             pct_x10, luma, hhex, _, _ = self.probe_seq.pop(0)
+                            bbox_s = "32,32,96,96"
+                        elif self.last_focus_bbox is not None and not first:
+                            pct_x10, luma, hhex = 35, 90, f"{hash(tuple(self.last_focus_bbox)) & 0xFFFFFFFFFFFFFFFF:016x}"
+                            bbox_s = ",".join(str(v) for v in self.last_focus_bbox)
                         else:
                             pct_x10, luma, hhex = 0, 90, "0011223344556677"
+                            bbox_s = "32,32,96,96"
                         conn.sendall(
                             f"OK v=5 first={first} changed=10 total=920 pct_x10={pct_x10} luma={luma} "
-                            f"hash={hhex} bbox=32,32,96,96 us=34000 flips=1\n".encode()
+                            f"hash={hhex} bbox={bbox_s} us=34000 flips=1\n".encode()
                         )
                 elif toks[0] == "SHOT":
                     if len(toks) >= 4 and toks[1] == "full" and toks[2] == "gray4":
                         if self.probe_seq:
                             _, _, _, lvl, pat = self.probe_seq.pop(0)
+                            conn.sendall(_make_x3s1_gray4_raw(160, 90, lvl, pat))
+                        elif self.focus_pos is not None:
+                            gx = int(round(self.focus_pos[0] * 160.0 / 1280.0))
+                            gy = int(round(self.focus_pos[1] * 90.0 / 720.0))
+                            conn.sendall(_make_x3s1_gray4_raw(160, 90, 4, 0, box=(gx - 5, gy - 4, gx + 5, gy + 4, 14)))
                         else:
-                            lvl, pat = 7, 0
-                        conn.sendall(_make_x3s1_gray4_raw(160, 90, lvl, pat))
+                            conn.sendall(_make_x3s1_gray4_raw(160, 90, 7, 0))
+                    elif len(toks) >= 4 and toks[1] == "full" and toks[2] == "rgb332":
+                        if self.active_hat in (0, 2, 4, 6):
+                            if self.active_hat == 0:
+                                self.slime_pos[1] = max(10, self.slime_pos[1] - self.slime_step)
+                            elif self.active_hat == 2:
+                                self.slime_pos[0] = min(150, self.slime_pos[0] + self.slime_step)
+                            elif self.active_hat == 4:
+                                self.slime_pos[1] = min(80, self.slime_pos[1] + self.slime_step)
+                            elif self.active_hat == 6:
+                                self.slime_pos[0] = max(10, self.slime_pos[0] - self.slime_step)
+                        is_black = self.rgb332_black
+                        if self.rgb332_room_change_after is not None:
+                            if self.rgb332_room_change_after <= 0:
+                                is_black = True
+                            else:
+                                self.rgb332_room_change_after -= 1
+                        if is_black:
+                            conn.sendall(_make_x3s1_rgb332_raw(160, 90, 0x00, sprite_box=None))
+                        else:
+                            sx, sy = self.slime_pos
+                            conn.sendall(_make_x3s1_rgb332_raw(160, 90, 0x0A, sprite_box=(sx - 3, sy - 3, sx + 3, sy + 3), sprite_val=0xFC))
+                    elif len(toks) >= 4 and toks[1] == "full" and toks[2] == "ycbcr420":
+                        conn.sendall(_make_x3s1_ycbcr420_raw(640, 360, 128, 128, 128))
+                    elif len(toks) >= 7 and toks[1] == "crop":
+                        cw, ch = int(toks[4]), int(toks[5])
+                        conn.sendall(_make_x3s1_bgr888_raw(cw, ch))
+                    elif len(toks) >= 2 and toks[1] == "tile" and self.tile_low_reuse:
+                        self._tile_fid += 1
+                        conn.sendall(_make_x3s1_t4_low_reuse_rgb565(1280, 720, fid=self._tile_fid))
                     else:
-                        # Small 320x180 or full 1280x720 depending on request
-                        if "tile" in toks:
-                            # Return a full_ext stream (valid X3S1) or full rgb565 at 1280x720
-                            conn.sendall(_make_x3s1_full_rgb565_raw(1280, 720, self.screen_color, self.screen_box))
-                        else:
-                            conn.sendall(_make_x3s1_full_rgb565_raw(1280, 720, self.screen_color, self.screen_box))
+                        conn.sendall(_make_x3s1_full_rgb565_raw(1280, 720, self.screen_color, self.screen_box))
                 else:
                     conn.sendall(b"ERR UNKNOWN\n")
         except OSError:
@@ -548,6 +742,53 @@ class TestEndToEndV6Stack(unittest.TestCase):
                 p3 = send_rpc(long_sock, {"op": "ping"})
                 self.assertTrue(p3["ok"])
                 self.assertNotEqual(p3["pid"], p1["pid"])
+
+                # Call 4: CLI focus_click reuses primary warm daemon
+                mock.focus_pos = [80, 72]
+                mock.last_focus_bbox = None
+                fc_out = os.path.join(td, "fc_cli.png")
+                cp4 = subprocess.run(
+                    [sys.executable, os.path.join(REPO, "xbox_agent.py"),
+                     "--url-file", uf, "--token-file", tf, "focus_click", "C1", fc_out,
+                     "--target", "aurora", "--axes", "x", "--hold-ms", "40", "--wait-ms", "40"],
+                    capture_output=True, text=True, check=True,
+                )
+                d4 = json.loads(cp4.stdout)
+                self.assertTrue(d4["used_v6_pilot"])
+                self.assertEqual(d4["stop_reason"], "clicked")
+                self.assertTrue(os.path.exists(fc_out))
+
+                # Call 5: CLI goto reuses primary warm daemon
+                mock.focus_pos = None
+                mock.last_focus_bbox = None
+                mock.slime_pos = [30, 45]
+                mock.active_hat = 8
+                gt_out = os.path.join(td, "gt_cli.png")
+                cp5 = subprocess.run(
+                    [sys.executable, os.path.join(REPO, "xbox_agent.py"),
+                     "--url-file", uf, "--token-file", tf, "goto", "400,360", gt_out,
+                     "--target", "game", "--poll-ms", "40", "--max-ms", "3000"],
+                    capture_output=True, text=True, check=True,
+                )
+                d5 = json.loads(cp5.stdout)
+                self.assertTrue(d5["used_v6_pilot"])
+                self.assertEqual(d5["stop_reason"], "arrived")
+                self.assertTrue(os.path.exists(gt_out))
+
+                # Call 6: CLI handoff reuses primary warm daemon
+                cp6 = subprocess.run(
+                    [sys.executable, os.path.join(REPO, "xbox_agent.py"),
+                     "--url-file", uf, "--token-file", tf, "handoff", "--goal", "open chest"],
+                    capture_output=True, text=True, check=True,
+                )
+                d6 = json.loads(cp6.stdout)
+                self.assertEqual(d6["goal"], "open chest")
+                self.assertIn("Goal: open chest", d6["handoff_text"])
+                self.assertIn("goto(400,360)", d6["handoff_text"])
+
+                p_final = send_rpc(sock_path, {"op": "ping"})
+                self.assertEqual(p_final["pid"], p1["pid"])
+                self.assertEqual(p_final["calls"], 5)
         finally:
             for sp in (sock_path, long_sock):
                 if sp:
@@ -561,7 +802,7 @@ class TestEndToEndV6Stack(unittest.TestCase):
             mock.close()
 
     def test_v5_bridge_404_graceful_fallback(self):
-        """Ensure xbox_agent.py act/walk still work seamlessly against an older bridge v5 (no /act or /pilot)."""
+        """Ensure xbox_agent.py act/walk/focus_click/goto still work seamlessly against bridge v5 (no /act or /pilot)."""
         token = "test-secret-v5-compat"
         mock = MockXboxServers(v5_mode=False)
         spec = importlib.util.spec_from_file_location("bridge_v5_mod", os.path.join(REPO, "bridge", "xbox_bridge_v5.py"))
@@ -586,6 +827,14 @@ class TestEndToEndV6Stack(unittest.TestCase):
                     rw = xb.walk("right", out2, max_ms=80)
                     self.assertFalse(rw["used_v6_pilot"])
                     self.assertEqual(rw["stop_reason"], "fallback_timed")
+                    out3 = os.path.join(td, "fb_fc.png")
+                    rfc = xb.focus_click("C2", out3)
+                    self.assertFalse(rfc["used_v6_pilot"])
+                    self.assertEqual(rfc["stop_reason"], "unsupported_bridge")
+                    out4 = os.path.join(td, "fb_gt.png")
+                    rgt = xb.goto("640,360", out4)
+                    self.assertFalse(rgt["used_v6_pilot"])
+                    self.assertEqual(rgt["stop_reason"], "unsupported_bridge")
                 finally:
                     xb.bridge.close()
         finally:
@@ -696,6 +945,243 @@ class TestEndToEndV6Stack(unittest.TestCase):
             mod.XSHOT.close()
             srv.shutdown()
             srv.server_close()
+
+    def test_atomic_png_target_point_and_handoff(self):
+        self.assertEqual(
+            parse_target_point("640,360", 1280, 720),
+            {"x": 640, "y": 360, "rect": [580, 315, 700, 405], "spec": "640,360"},
+        )
+        self.assertEqual(
+            parse_target_point("D2", 1280, 720),
+            {"x": 560, "y": 216, "rect": [480, 144, 640, 288], "spec": "D2"},
+        )
+        self.assertEqual(
+            parse_target_point("C2:E3", 1280, 720),
+            {"x": 560, "y": 288, "rect": [320, 144, 800, 432], "spec": "C2:E3"},
+        )
+        self.assertEqual(
+            parse_target_point("100,200,300,150", 1280, 720),
+            {"x": 250, "y": 275, "rect": [100, 200, 400, 350], "spec": "100,200,300,150"},
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            p_atomic = os.path.join(td, "atomic.png")
+            img_a = Image.new("RGB", (64, 48), (20, 40, 80))
+            nbytes = _atomic_save_png(img_a, p_atomic, compress_level=1)
+            self.assertEqual(nbytes, os.path.getsize(p_atomic))
+            self.assertFalse(any(".tmp." in fn for fn in os.listdir(td)))
+            with Image.open(p_atomic) as reopened:
+                self.assertEqual(reopened.size, (64, 48))
+
+            # Check target_marker overlay renders cyan pixels at scaled coordinates (+28px top bar)
+            vlm_p = os.path.join(td, "marker.png")
+            dark = Image.new("RGB", (1280, 720), (20, 30, 50))
+            render_vlm_image(dark, vlm_p, turn=1, action_label="focus_click(640,360)", target_marker=(640, 360))
+            with Image.open(vlm_p) as vm:
+                self.assertEqual(vm.size, (768, 460))
+                pr, pg, pb = vm.getpixel((384, 244))
+                self.assertGreater(pg, 150)
+                self.assertGreater(pb, 150)
+                self.assertLess(pr, 40)
+
+            # SessionTracker.handoff_summary + XboxAgent.handoff delegation
+            sf = os.path.join(td, "handoff_state.json")
+            tr = SessionTracker(state_file=sf)
+            room_a = Image.new("RGB", (160, 90), (20, 60, 140))
+            from PIL import ImageDraw
+            ImageDraw.Draw(room_a).rectangle([10, 10, 60, 70], fill=(240, 220, 40))
+            room_b = Image.new("RGB", (160, 90), (160, 40, 40))
+            ImageDraw.Draw(room_b).rectangle([90, 20, 140, 80], fill=(40, 240, 180))
+            tr.record("look", room_a, None, is_action=False)
+            tr.record("act(right)", room_b, room_a, stop_reason="room_change", is_action=True)
+            tr.record("act(right)", room_b, room_b, stop_reason="no_change", is_action=True)
+            tr.add_note("Key is in C2")
+            ho_stuck = tr.handoff_summary(goal="reach boss")
+            self.assertEqual(ho_stuck["turn"], 3)
+            self.assertEqual(ho_stuck["consecutive_stuck"], 1)
+            self.assertIn("STUCK(1x)", ho_stuck["handoff_text"])
+            self.assertIn("Key is in C2", ho_stuck["handoff_text"])
+
+            tr.record("act(left)", room_a, room_b, is_action=True)
+            xb = XboxAgent(BridgeClient("http://127.0.0.1:9", token="t"), state_file=sf)
+            try:
+                ho = xb.handoff(goal="reach boss")
+            finally:
+                xb.bridge.close()
+            self.assertEqual(ho["goal"], "reach boss")
+            self.assertEqual(ho["turn"], 4)
+            self.assertIn("Goal: reach boss", ho["handoff_text"])
+            self.assertIn("LOOP->T01", ho["handoff_text"])
+            self.assertIn("Notes:", ho["handoff_text"])
+
+    def test_focus_click_v5_tilehash_and_screen_change_abort(self):
+        token = "test-secret-fc-v5"
+        mock = MockXboxServers(v5_mode=True)
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                xb = XboxAgent(BridgeClient(url, token=token), state_file=os.path.join(td, "state.json"))
+                try:
+                    mock.focus_pos = [80, 72]  # A1
+                    mock.last_focus_bbox = None
+                    out1 = os.path.join(td, "fc_v5.png")
+                    r1 = xb.focus_click("C2", out1, target="aurora", confirm="a", hold_ms=40, wait_ms=40)
+                    self.assertTrue(r1["used_v6_pilot"])
+                    self.assertEqual(r1["probe_method"], "tilehash")
+                    self.assertEqual(r1["stop_reason"], "clicked")
+                    self.assertGreaterEqual(r1["steps_taken"], 1)
+                    self.assertEqual(r1["target_pos"], [400, 216])
+                    self.assertIsNotNone(r1["final_pos"])
+                    # Verify confirm button A (bit 0x20 in byte 5) was sent via PRESS
+                    self.assertTrue(
+                        any(int(rep[10:12], 16) & 0x20 for rep in mock.focus_press_reports),
+                        mock.focus_press_reports,
+                    )
+
+                    # Screen change abort on first move skips confirm click
+                    mock.focus_press_reports.clear()
+                    mock.focus_pos = [80, 72]
+                    mock.last_focus_bbox = None
+                    mock.probe_seq = [
+                        (0, 90, "h0", 0, 0),
+                        (500, 5, "h1", 0, 0),
+                    ]
+                    out2 = os.path.join(td, "fc_abort.png")
+                    r2 = xb.focus_click("E3", out2, target="aurora", confirm="a", hold_ms=40, wait_ms=40)
+                    self.assertEqual(r2["stop_reason"], "screen_change")
+                    self.assertFalse(any(int(rep[10:12], 16) & 0x20 for rep in mock.focus_press_reports))
+                finally:
+                    xb.bridge.close()
+        finally:
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
+
+    def test_focus_click_v4d_gray4_bbox(self):
+        token = "test-secret-fc-v4d"
+        mock = MockXboxServers(v5_mode=False)
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                xb = XboxAgent(BridgeClient(url, token=token), state_file=os.path.join(td, "state.json"))
+                try:
+                    mock.focus_pos = [80, 72]  # A1
+                    out = os.path.join(td, "fc_v4d.png")
+                    r = xb.focus_click("C1", out, target="game", confirm="a", axes="x", hold_ms=40, wait_ms=40)
+                    self.assertTrue(r["used_v6_pilot"])
+                    self.assertEqual(r["probe_method"], "gray4_probe")
+                    self.assertEqual(r["stop_reason"], "clicked")
+                    self.assertGreaterEqual(r["steps_taken"], 1)
+                    self.assertEqual(r["target_pos"], [400, 72])
+                    self.assertTrue(os.path.exists(out))
+                finally:
+                    xb.bridge.close()
+        finally:
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
+
+    def test_goto_yellow_slime_arrives_and_room_change(self):
+        token = "test-secret-goto"
+        mock = MockXboxServers(v5_mode=True)
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                xb = XboxAgent(BridgeClient(url, token=token), state_file=os.path.join(td, "state.json"))
+                try:
+                    mock.slime_pos = [30, 45]  # ~[240, 360] in 1280x720
+                    mock.active_hat = 8
+                    out1 = os.path.join(td, "goto_ok.png")
+                    r1 = xb.goto("560,360", out1, target="game", poll_ms=40, max_ms=3000, arrive_px=56)
+                    self.assertTrue(r1["used_v6_pilot"])
+                    self.assertEqual(r1["stop_reason"], "arrived")
+                    self.assertLessEqual(r1["dist_px"], 56.0)
+                    self.assertGreaterEqual(r1["polls"], 1)
+                    self.assertEqual(r1["target_pos"], [560, 360])
+                    self.assertIsNotNone(r1["start_pos"])
+                    self.assertLess(abs(r1["start_pos"][0] - 240), 16)
+                    self.assertLess(abs(r1["final_pos"][0] - 560), 57)
+
+                    # Black frame triggers room_change abort
+                    mock.slime_pos = [30, 45]
+                    mock.active_hat = 8
+                    mock.rgb332_room_change_after = 2
+                    out2 = os.path.join(td, "goto_room.png")
+                    r2 = xb.goto("960,360", out2, target="game", poll_ms=40, max_ms=3000)
+                    self.assertTrue(r2["used_v6_pilot"])
+                    self.assertEqual(r2["stop_reason"], "room_change")
+                finally:
+                    xb.bridge.close()
+        finally:
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
+
+    def test_crt_fast_ycbcr420_and_zoom_remote_upgrade(self):
+        token = "test-secret-crt"
+        mock = MockXboxServers(v5_mode=True)
+        mock.tile_low_reuse = True
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                xb = XboxAgent(BridgeClient(url, token=token), state_file=os.path.join(td, "state.json"))
+                try:
+                    # Turn 1: tile shot returns 0% reuse T4 -> auto switches to full mode
+                    out1 = os.path.join(td, "crt1.png")
+                    r1 = xb.look(out1)
+                    self.assertEqual(r1["auto_selected"], "tile")
+                    self.assertEqual(r1["reuse_pct"], 0.0)
+                    self.assertEqual(xb.shots._auto_mode, "full")
+
+                    # Turn 2: look() uses fast_full=True -> SHOT full ycbcr420 2 lz4 3 (640x360)
+                    out2 = os.path.join(td, "crt2.png")
+                    r2 = xb.look(out2)
+                    self.assertEqual(r2["auto_selected"], "full_fast")
+                    self.assertEqual(xb.shots.last_hd_img.size, (640, 360))
+                    self.assertIn("SHOT full ycbcr420 2 lz4 3", mock.xshot_cmds)
+
+                    # Default zoom upgrades scaled 640x360 frame to exact 1:1 bgr888 remote crop
+                    z1_p = os.path.join(td, "zoom_remote.png")
+                    z1 = xb.crop_local(z1_p, "C2:D3")
+                    self.assertTrue(z1["remote_upgrade"])
+                    self.assertEqual(z1["crop"], [320, 144, 320, 288])
+                    self.assertEqual(z1["out_size"], [320, 288])
+                    self.assertIn("SHOT crop 320 144 320 288 bgr888 1", mock.xshot_cmds)
+                    with Image.open(z1_p) as zi:
+                        self.assertEqual(zi.size, (320, 288))
+                        self.assertEqual(zi.getpixel((0, 0)), (40, 120, 200))
+
+                    # Remote upgrade with scale=2 resizes atomically with nearest neighbor
+                    z1s_p = os.path.join(td, "zoom_remote_s2.png")
+                    z1s = xb.crop_local(z1s_p, "C2", scale=2)
+                    self.assertTrue(z1s["remote_upgrade"])
+                    self.assertEqual(z1s["crop"], [320, 144, 160, 144])
+                    self.assertEqual(z1s["out_size"], [320, 288])
+                    with Image.open(z1s_p) as zsi:
+                        self.assertEqual(zsi.size, (320, 288))
+
+                    # remote_if_scaled=False stays local in 0 ms network
+                    z2_p = os.path.join(td, "zoom_local.png")
+                    z2 = xb.crop_local(z2_p, "C2:D3", remote_if_scaled=False)
+                    self.assertFalse(z2["remote_upgrade"])
+                    self.assertEqual(z2["net_ms"], 0.0)
+                    self.assertEqual(z2["src_size"], [640, 360])
+                    self.assertEqual(z2["out_size"], [160, 144])
+
+                    # Classic hd() stays at fast_full=False (rgb565)
+                    hd_p = os.path.join(td, "hd_compat.png")
+                    xb.hd(hd_p)
+                    self.assertIn("SHOT full rgb565 1 rle 1", mock.xshot_cmds)
+                finally:
+                    xb.bridge.close()
+        finally:
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
 
 
 if __name__ == "__main__":

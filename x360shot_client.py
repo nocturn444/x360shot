@@ -160,7 +160,8 @@ def decode_x3s_stream(data: bytes, out_path: str = None, png_compress: int = 1, 
             elif tag_ch in ("U", "L", "R"):
                 if fmt == 7:
                     # YCbCr 4:2:0 strips are packed planar per strip -> decode directly into rgb!
-                    strip_out.extend(_decompress_block(tag_ch, val, blk, tmp)[0])
+                    dec, tmp = _decompress_block(tag_ch, val, blk, tmp)
+                    strip_out.extend(dec)
                 else:
                     dec, tmp = _decompress_block(tag_ch, val, blk, tmp)
                     strip_out.extend(dec)
@@ -344,7 +345,14 @@ class SmartShotClient:
         self._full_since_probe = 0
         self.last_hd_img = None
 
-    def next_hd_cmd(self, fmt: str = "rgb565", mode: str = "auto", codec: str = "rle", accel: int = 1) -> dict:
+    def next_hd_cmd(
+        self,
+        fmt: str = "rgb565",
+        mode: str = "auto",
+        codec: str = "rle",
+        accel: int = 1,
+        fast_full: bool = False,
+    ) -> dict:
         """Build the next adaptive SHOT command without executing it (for bridge v6 /act & /pilot)."""
         if mode != "auto":
             if mode == "tile":
@@ -372,6 +380,15 @@ class SmartShotClient:
         if chosen == "tile":
             cmd = f"SHOT tile {fmt} {codec} {accel} 1 1 {self.cache.frame_id} {self.cache.dict_gen}"
             return {"cmd": cmd, "use_cache": True, "chosen": "tile", "probing": probing, "auto": True}
+
+        if fast_full:
+            return {
+                "cmd": "SHOT full ycbcr420 2 lz4 3",
+                "use_cache": False,
+                "chosen": "full_fast",
+                "probing": False,
+                "auto": True,
+            }
 
         return {
             "cmd": f"SHOT full {fmt} 1 {codec} {accel}",
@@ -419,9 +436,9 @@ class SmartShotClient:
                         self._auto_mode = "tile"
                         self._probe_interval = self.auto_probe_every
                         self._full_since_probe = 0
-            else:
+            elif plan["chosen"] in ("full", "full_fast"):
                 self._full_since_probe += 1
-                meta["auto_selected"] = "full"
+                meta["auto_selected"] = plan["chosen"]
                 meta["reuse_pct"] = None
         return meta
 
@@ -444,8 +461,8 @@ class SmartShotClient:
         meta["total_ms"] = round((t2 - t0) * 1000.0, 1)
         return meta
 
-    def _adaptive_shot(self, fmt: str, out_path: str, mode: str, codec: str, accel: int, skip_if_unchanged: bool, return_image: bool = False):
-        plan = self.next_hd_cmd(fmt=fmt, mode=mode, codec=codec, accel=accel)
+    def _adaptive_shot(self, fmt: str, out_path: str, mode: str, codec: str, accel: int, skip_if_unchanged: bool, return_image: bool = False, fast_full: bool = False):
+        plan = self.next_hd_cmd(fmt=fmt, mode=mode, codec=codec, accel=accel, fast_full=fast_full)
         qs = urllib.parse.urlencode({"cmd": plan["cmd"]})
         t0 = time.monotonic()
         st, _, body = self.cli._request("GET", f"/xshot?{qs}")

@@ -320,11 +320,47 @@ class DaemonState:
                     grid=bool(args.get("grid", True)),
                     max_w=int(args.get("max_w", 768)),
                 )
+            elif op == "focus_click":
+                data = xb.focus_click(
+                    args["spec"],
+                    args["out"],
+                    target=args.get("target", "game"),
+                    confirm=args.get("confirm", "a"),
+                    axes=args.get("axes", "both"),
+                    max_steps=int(args.get("max_steps", 12)),
+                    hold_ms=args.get("hold_ms"),
+                    wait_ms=args.get("wait_ms"),
+                    settle=bool(args.get("settle", True)),
+                    grid=bool(args.get("grid", True)),
+                    max_w=int(args.get("max_w", 768)),
+                    mode=args.get("mode", "auto"),
+                )
+            elif op == "goto":
+                data = xb.goto(
+                    args["spec"],
+                    args["out"],
+                    target=args.get("target", "game"),
+                    tracker=args.get("tracker", "yellow_slime"),
+                    color_rgb=args.get("color_rgb"),
+                    color_tol=int(args.get("color_tol", 60)),
+                    max_ms=int(args.get("max_ms", 3500)),
+                    poll_ms=int(args.get("poll_ms", 90)),
+                    arrive_px=int(args.get("arrive_px", 56)),
+                    room_pct=float(args.get("room_pct", 45.0)),
+                    roi_y=args.get("roi_y"),
+                    settle=bool(args.get("settle", True)),
+                    grid=bool(args.get("grid", True)),
+                    max_w=int(args.get("max_w", 768)),
+                    mode=args.get("mode", "auto"),
+                )
+            elif op == "handoff":
+                data = xb.handoff(goal=args.get("goal"))
             elif op == "zoom":
                 data = xb.crop_local(
                     args["out"],
                     args["spec"],
                     scale=int(args.get("scale", 1)),
+                    remote_if_scaled=bool(args.get("remote_if_scaled", True)),
                 )
             elif op == "history":
                 data = xb.history()
