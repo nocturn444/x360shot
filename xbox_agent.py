@@ -126,8 +126,8 @@ def parse_macro_steps(
 
     addr = resolve_target_addr(target)
     is_dash = (addr == SLOT0_ADDR)
-    def_hold = int(hold_ms) if hold_ms is not None else (110 if is_dash else 240)
-    def_wait = int(wait_ms) if wait_ms is not None else (130 if is_dash else 240)
+    def_hold = int(hold_ms) if hold_ms is not None else (110 if is_dash else 300)
+    def_wait = int(wait_ms) if wait_ms is not None else (130 if is_dash else 300)
 
     steps: list[dict] = []
     for raw_tok in macro.split(","):
@@ -1012,6 +1012,8 @@ class XboxAgent:
             shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
 
         hd_img = shot_meta.get("image") or self.shots.last_hd_img
+        if hd_img is None:
+            raise RuntimeError("No HD image decoded after walk()")
         total_ms = round((time.monotonic() - t0) * 1000.0, 1)
         return self._finalize_vlm_turn(
             action_label=label,
@@ -1087,14 +1089,16 @@ class XboxAgent:
 
         if shot_meta is None:
             is_dash = (addr == SLOT0_ADDR)
-            h_ms = hold_ms if hold_ms is not None else (110 if is_dash else 240)
-            w_ms = wait_ms if wait_ms is not None else (130 if is_dash else 240)
+            h_ms = hold_ms if hold_ms is not None else (110 if is_dash else 300)
+            w_ms = wait_ms if wait_ms is not None else (130 if is_dash else 300)
             steps = [{"buttons": btn_list, "hold_ms": h_ms, "wait_ms": w_ms}] * int(max_taps)
             self.bridge.seq(steps, addr=addr, auto_neutral=True)
             stop_reason = "fallback_seq"
             shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
 
         hd_img = shot_meta.get("image") or self.shots.last_hd_img
+        if hd_img is None:
+            raise RuntimeError("No HD image decoded after tap_until()")
         total_ms = round((time.monotonic() - t0) * 1000.0, 1)
         return self._finalize_vlm_turn(
             action_label=label,
@@ -1153,6 +1157,8 @@ class XboxAgent:
             shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
 
         hd_img = shot_meta.get("image") or self.shots.last_hd_img
+        if hd_img is None:
+            raise RuntimeError("No HD image decoded after wait_settled()")
         total_ms = round((time.monotonic() - t0) * 1000.0, 1)
         return self._finalize_vlm_turn(
             action_label="wait_settled",
@@ -1203,13 +1209,15 @@ class XboxAgent:
 def _resolve_daemon_sock(args) -> Optional[str]:
     if getattr(args, "no_daemon", False) or os.environ.get("XBOX_NO_DAEMON") == "1":
         return None
+    from xbox_daemon import normalize_sock_path
+
     if getattr(args, "sock", None):
-        return os.path.abspath(args.sock)
+        return normalize_sock_path(args.sock)
     if os.environ.get("XBOX_DAEMON_SOCK"):
-        return os.path.abspath(os.environ["XBOX_DAEMON_SOCK"])
+        return normalize_sock_path(os.environ["XBOX_DAEMON_SOCK"])
     uf = getattr(args, "url_file", None) or os.environ.get("XBOX_URL_FILE")
     if uf:
-        return os.path.join(os.path.dirname(os.path.abspath(uf)), "xbox_daemon.sock")
+        return normalize_sock_path(os.path.join(os.path.dirname(os.path.abspath(uf)), "xbox_daemon.sock"))
     return None
 
 

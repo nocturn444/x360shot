@@ -1508,6 +1508,17 @@ static uint32_t read_slot_pkt(uint32_t slot_addr)
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+static uint8_t read_slot_user_index(uint32_t slot_addr)
+{
+	return *(const volatile uint8_t *)(uintptr_t)(slot_addr + 11u);
+}
+
+static uint32_t read_slot_status(uint32_t slot_addr)
+{
+	const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)(slot_addr + 16u);
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
 static void write_slot_report(uint32_t slot_addr, const uint8_t rep[11])
 {
 	volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)slot_addr;
@@ -1526,6 +1537,10 @@ static bool handle_setinput(int32_t sock, uint32_t slot, const char *hex22)
 	uint32_t addr = WI_SLOT0_ADDR + slot * WI_SLOT_STRIDE;
 	if (!range_valid(addr, 20u)) {
 		static const char e[] = "ERR NO_SLOT\n";
+		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
+	}
+	if (read_slot_status(addr) != 1u || read_slot_user_index(addr) >= 4u) {
+		static const char e[] = "ERR SLOT_INACTIVE\n";
 		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
 	}
 	write_slot_report(addr, rep);
@@ -1561,6 +1576,10 @@ static bool handle_press(int32_t sock, uint32_t slot, const char *hex22,
 	uint32_t addr = WI_SLOT0_ADDR + slot * WI_SLOT_STRIDE;
 	if (!range_valid(addr, 20u)) {
 		static const char e[] = "ERR NO_SLOT\n";
+		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
+	}
+	if (read_slot_status(addr) != 1u || read_slot_user_index(addr) >= 4u) {
+		static const char e[] = "ERR SLOT_INACTIVE\n";
 		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
 	}
 
@@ -1651,11 +1670,18 @@ static bool handle_tilehash(int32_t sock, bool force_reset)
 			uint32_t cur_d1 = GPU_MMIO_BASE[REG_D1GRPH_ADDR];
 			if (cur_d1 != last_d1) { flips++; last_d1 = cur_d1; }
 
-			/* Sample 4 pixels from L1-cached g_tile64 for fast black/fade detection */
-			uint32_t p0 = tile32[0];
-			uint32_t p1 = tile32[256];
-			uint32_t p2 = tile32[512];
-			uint32_t p3 = tile32[768];
+			/* Sample 4 pixels from L1-cached g_tile64 clamped to valid tile height th */
+			uint32_t r0 = 0u;
+			uint32_t r1 = th >> 2;
+			uint32_t r2 = th >> 1;
+			uint32_t r3 = (th * 3u) >> 2;
+			if (r1 >= th) r1 = th - 1u;
+			if (r2 >= th) r2 = th - 1u;
+			if (r3 >= th) r3 = th - 1u;
+			uint32_t p0 = tile32[r0 << 5];
+			uint32_t p1 = tile32[r1 << 5];
+			uint32_t p2 = tile32[r2 << 5];
+			uint32_t p3 = tile32[r3 << 5];
 			luma_sum += (((p0 >> 8) & 0xFFu) * 77u + ((p0 >> 16) & 0xFFu) * 150u + (p0 >> 24) * 29u) >> 8;
 			luma_sum += (((p1 >> 8) & 0xFFu) * 77u + ((p1 >> 16) & 0xFFu) * 150u + (p1 >> 24) * 29u) >> 8;
 			luma_sum += (((p2 >> 8) & 0xFFu) * 77u + ((p2 >> 16) & 0xFFu) * 150u + (p2 >> 24) * 29u) >> 8;
@@ -1768,7 +1794,7 @@ static bool handle_client(int32_t sock, bool *want_unload)
 			}
 			if (!handle_setinput(sock, slot, toks[2])) break;
 		} else if (my_streq(toks[0], "PRESS")) {
-			uint32_t slot = 0u, min_pkts = 2u, max_ms = 300u, wait_ms = 200u;
+			uint32_t slot = 0u, min_pkts = 0u, max_ms = 300u, wait_ms = 200u;
 			if (nt < 3u || !parse_u32(toks[1], &slot) ||
 			    (nt >= 4u && !parse_u32(toks[3], &min_pkts)) ||
 			    (nt >= 5u && !parse_u32(toks[4], &max_ms)) ||

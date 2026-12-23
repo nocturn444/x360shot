@@ -335,8 +335,11 @@ class TestEndToEndV6Stack(unittest.TestCase):
                     self.assertGreater(r2["pct_changed"], 50.0)
                     self.assertFalse(r2["stuck"])
                     self.assertIsNone(r2["loop_turn"])
-                    # Ensure xbdm was NOT needed for pure v5 PRESS_SYNC!
+                    # Ensure xbdm was NOT needed for pure v5 PRESS_SYNC and min_pkts defaulted to 0
                     self.assertEqual(len(mock.xbdm_cmds), 0)
+                    press_cmds = [c for c in mock.xshot_cmds if c.startswith("PRESS ")]
+                    self.assertTrue(press_cmds)
+                    self.assertTrue(all(c.split()[3] == "0" for c in press_cmds), press_cmds)
 
                     # Turn 3: walk() hits wall in LAN -> stops early via TILEHASH
                     mock.probe_seq = [
@@ -376,9 +379,25 @@ class TestEndToEndV6Stack(unittest.TestCase):
                     r5 = xb.tap_until("down", out5, target="aurora", max_taps=6, hold_ms=40, wait_ms=40)
                     self.assertEqual(r5["stop_reason"], "no_change")
                     self.assertEqual(r5["taps_done"], 2)
+
+                    # Turn 6: subtle particle noise (<= wall_pct) with changing hashes still reports wall_no_move
+                    mock.probe_seq = [
+                        (0, 90, "eeee000000000001", 8, 1),
+                        (4, 90, "eeee000000000002", 8, 1),
+                        (6, 90, "eeee000000000003", 8, 1),
+                    ]
+                    out6 = os.path.join(td, "t6.png")
+                    r6 = xb.walk("right", out6, max_ms=2000, min_ms=30, poll_ms=30)
+                    self.assertEqual(r6["stop_reason"], "wall_no_move")
+
+                    # Explicit min_pkts is passed through to PRESS
+                    out7 = os.path.join(td, "t7.png")
+                    xb.act([{"buttons": ["a"], "hold_ms": 200, "wait_ms": 50, "min_pkts": 3}], out7, target="game", settle=False)
+                    self.assertTrue(any(c.startswith("PRESS ") and c.split()[3] == "3" for c in mock.xshot_cmds))
                 finally:
                     xb.bridge.close()
         finally:
+            mod.XSHOT.close()
             srv.shutdown()
             srv.server_close()
             mock.close()
@@ -409,6 +428,58 @@ class TestEndToEndV6Stack(unittest.TestCase):
                 finally:
                     xb.bridge.close()
         finally:
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
+
+    def test_mid_sequence_unknown_does_not_replay_on_xbdm(self):
+        token = "test-secret-midseq"
+        mock = MockXboxServers(v5_mode=True)
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        try:
+            mod.XSHOT.v5_capable = True
+            orig_text = mod.xshot_text
+            calls = {"n": 0}
+
+            def flaky_text(cmd):
+                if cmd.startswith("PRESS "):
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        return "ERR UNKNOWN"
+                return orig_text(cmd)
+
+            mod.xshot_text = flaky_text
+            with self.assertRaises(RuntimeError):
+                mod.run_seq(
+                    {
+                        "target": "game",
+                        "steps": [
+                            {"buttons": ["a"], "hold_ms": 100, "wait_ms": 20},
+                            {"buttons": ["b"], "hold_ms": 100, "wait_ms": 20},
+                        ],
+                    },
+                    prefer_v5=True,
+                )
+            self.assertEqual(len(mock.xbdm_cmds), 0)
+        finally:
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
+
+    def test_xshot_pool_idle_release(self):
+        token = "test-secret-idle"
+        mock = MockXboxServers(v5_mode=True)
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        try:
+            mod.XSHOT_IDLE_CLOSE_S = 0.15
+            self.assertEqual(mod.xshot_text("PING"), "OK x360shot v5")
+            self.assertIsNotNone(mod.XSHOT._sock)
+            time.sleep(0.35)
+            self.assertIsNone(mod.XSHOT._sock)
+        finally:
+            mod.XSHOT.close()
             srv.shutdown()
             srv.server_close()
             mock.close()
@@ -418,6 +489,7 @@ class TestEndToEndV6Stack(unittest.TestCase):
         mock = MockXboxServers(v5_mode=True)
         mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
         sock_path = None
+        long_sock = None
         try:
             with tempfile.TemporaryDirectory() as td:
                 uf = os.path.join(td, "xbox_bridge_url")
@@ -456,12 +528,30 @@ class TestEndToEndV6Stack(unittest.TestCase):
                 p2 = send_rpc(sock_path, {"op": "ping"})
                 self.assertEqual(p1["pid"], p2["pid"])
                 self.assertEqual(p2["calls"], 2)
+
+                # Call 3: AF_UNIX path >108 bytes hashes transparently to /tmp
+                nested = os.path.join(td, "a" * 45, "b" * 45, "c" * 45)
+                os.makedirs(nested, exist_ok=True)
+                long_sock = os.path.join(nested, "xbox_daemon_long_path.sock")
+                self.assertGreater(len(long_sock), 120)
+                out3 = os.path.join(td, "c3.png")
+                cp3 = subprocess.run(
+                    [sys.executable, os.path.join(REPO, "xbox_agent.py"),
+                     "--url-file", uf, "--token-file", tf, "--sock", long_sock, "look", out3],
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(json.loads(cp3.stdout)["turn"], 2)
+                p3 = send_rpc(long_sock, {"op": "ping"})
+                self.assertTrue(p3["ok"])
+                self.assertNotEqual(p3["pid"], p1["pid"])
         finally:
-            if sock_path and os.path.exists(sock_path):
-                try:
-                    send_rpc(sock_path, {"op": "stop"}, timeout=2.0)
-                except Exception:
-                    pass
+            for sp in (sock_path, long_sock):
+                if sp:
+                    try:
+                        send_rpc(sp, {"op": "stop"}, timeout=2.0)
+                    except Exception:
+                        pass
+            mod.XSHOT.close()
             srv.shutdown()
             srv.server_close()
             mock.close()

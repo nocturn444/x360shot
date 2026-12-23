@@ -15,6 +15,7 @@ exits cleanly after idle_timeout seconds (default 1800s) so no stale daemons lin
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -22,6 +23,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Optional
@@ -29,6 +31,22 @@ from typing import Optional
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+
+# Linux AF_UNIX sun_path is 108 bytes including NUL; leave headroom.
+MAX_UNIX_SOCK_BYTES = 104
+
+
+def normalize_sock_path(sock_path: str) -> str:
+    """Return sock_path if it fits in AF_UNIX sun_path, else a deterministic /tmp hashed path."""
+    abs_p = os.path.abspath(sock_path)
+    if len(abs_p.encode("utf-8")) <= MAX_UNIX_SOCK_BYTES:
+        return abs_p
+    digest = hashlib.sha256(abs_p.encode("utf-8")).hexdigest()[:16]
+    tmp_dir = tempfile.gettempdir()
+    candidate = os.path.join(tmp_dir, f"xbox_daemon_{digest}.sock")
+    if len(candidate.encode("utf-8")) > MAX_UNIX_SOCK_BYTES:
+        candidate = f"/tmp/xbox_daemon_{digest}.sock"
+    return candidate
 
 
 def _read_file_strip(path: Optional[str]) -> Optional[str]:
@@ -40,6 +58,7 @@ def _read_file_strip(path: Optional[str]) -> Optional[str]:
 
 def send_rpc(sock_path: str, req: dict, timeout: float = 45.0) -> dict:
     """Send a single newline-delimited JSON RPC request to xbox_daemon."""
+    sock_path = normalize_sock_path(sock_path)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
@@ -71,7 +90,7 @@ def ensure_daemon(
     startup_timeout: float = 4.0,
 ) -> bool:
     """Ensure xbox_daemon is running on sock_path; spawn detached if needed."""
-    sock_path = os.path.abspath(sock_path)
+    sock_path = normalize_sock_path(sock_path)
     if os.path.exists(sock_path):
         try:
             rep = send_rpc(sock_path, {"op": "ping"}, timeout=1.5)
@@ -327,7 +346,7 @@ def serve_daemon(
     state_file: Optional[str],
     idle_timeout: int = 1800,
 ):
-    sock_path = os.path.abspath(sock_path)
+    sock_path = normalize_sock_path(sock_path)
     os.makedirs(os.path.dirname(sock_path) or ".", exist_ok=True)
     if os.path.exists(sock_path):
         try:

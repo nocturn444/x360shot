@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlparse
 
 VERSION = 6
 XSHOT_PORT = int(os.environ.get("XSHOT_PORT", "731"))
+XSHOT_IDLE_CLOSE_S = float(os.environ.get("XSHOT_IDLE_CLOSE_S", "2.0"))
 XBOX_HOST = os.environ.get("XBOX360_HOST", "192.168.0.70")
 XBOX_PORT = int(os.environ.get("XBOX360_PORT", "730"))
 BIND_PORT = int(os.environ.get("BRIDGE_PORT", "8080"))
@@ -162,14 +163,22 @@ def parse_slot_pkt_from_state(state_reply, slot_idx):
 
 
 class XShotPool:
-    """Persistent, auto-reconnecting TCP client for x360shot :731."""
+    """Persistent, auto-reconnecting TCP client for x360shot :731 with idle release."""
 
     def __init__(self):
         self._sock = None
         self._r = None
+        self._idle_timer = None
+        self._last_used = 0.0
         self.v5_capable = None  # None=unknown, True/False once probed
 
+    def _cancel_timer_locked(self):
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
     def _close_locked(self):
+        self._cancel_timer_locked()
         if self._r is not None:
             try:
                 self._r.close()
@@ -183,7 +192,38 @@ class XShotPool:
                 pass
             self._sock = None
 
+    def close(self):
+        with XSHOT_LOCK:
+            self._close_locked()
+
+    def _idle_close(self):
+        with XSHOT_LOCK:
+            if self._sock is None:
+                self._idle_timer = None
+                return
+            idle_for = time.monotonic() - self._last_used
+            delay = XSHOT_IDLE_CLOSE_S
+            if delay <= 0 or idle_for >= delay - 0.05:
+                self._close_locked()
+            else:
+                self._idle_timer = threading.Timer(delay - idle_for, self._idle_close)
+                self._idle_timer.daemon = True
+                self._idle_timer.start()
+
+    def _finish_call_locked(self):
+        delay = XSHOT_IDLE_CLOSE_S
+        self._last_used = time.monotonic()
+        self._cancel_timer_locked()
+        if delay <= 0:
+            self._close_locked()
+        elif self._sock is not None:
+            t = threading.Timer(delay, self._idle_close)
+            t.daemon = True
+            self._idle_timer = t
+            t.start()
+
     def _ensure_locked(self, timeout=10.0):
+        self._cancel_timer_locked()
         if self._sock is None:
             s = socket.create_connection((XBOX_HOST, XSHOT_PORT), timeout=timeout)
             s.settimeout(timeout)
@@ -213,6 +253,8 @@ class XShotPool:
                     if cmd.strip() == "UNLOAD":
                         self._close_locked()
                         self.v5_capable = None
+                    else:
+                        self._finish_call_locked()
                     return rep
                 except OSError:
                     self._close_locked()
@@ -250,6 +292,7 @@ class XShotPool:
                                     raise ValueError(f"bad block size {bl_comp}")
                                 out.extend(recv_exact(r, bl_comp))
                     lan_ms = (time.monotonic() - t0) * 1000.0
+                    self._finish_call_locked()
                     return bytes(out), {
                         "X-XShot-Lan-Ms": f"{lan_ms:.1f}",
                         "X-XShot-Status": status,
@@ -629,20 +672,20 @@ def _try_run_steps_v5(validated, auto_neutral=True):
             if hold_ms is not None:
                 h_ms = max(0, min(5000, int(hold_ms)))
                 w_ms = max(0, min(10000, int(st.get("wait_ms", 0))))
-                # Respect explicit long holds (>450ms) with min_pkts=0 unless caller sets min_pkts
+                # Respect hold_ms as a timed hold unless caller explicitly requests packet-sync via min_pkts
                 if "min_pkts" in st:
                     min_pkts = max(0, min(60, int(st["min_pkts"])))
                 else:
-                    min_pkts = 0 if h_ms > 450 else 2
+                    min_pkts = 0
                 total_sleep += (h_ms + w_ms) / 1000.0
                 if total_sleep > 30.0:
                     raise ValueError("total sleep budget >30s")
                 rep = xshot_text(f"PRESS {slot_idx} {hx} {min_pkts} {h_ms} {w_ms}")
                 if not rep.startswith("OK"):
-                    if "UNKNOWN" in rep:
+                    if "UNKNOWN" in rep and i == 0:
                         XSHOT.v5_capable = False
                         return None
-                    raise RuntimeError(f"PRESS failed: {rep}")
+                    raise RuntimeError(f"PRESS failed at step {i}: {rep}")
                 kv = parse_kv_line(rep)
                 dpkt = int(kv.get("dpkt", "0")) if kv.get("dpkt", "").isdigit() else 0
                 dpkt_sum += dpkt
@@ -654,10 +697,10 @@ def _try_run_steps_v5(validated, auto_neutral=True):
             else:
                 rep = xshot_text(f"SETINPUT {slot_idx} {hx}")
                 if not rep.startswith("OK"):
-                    if "UNKNOWN" in rep:
+                    if "UNKNOWN" in rep and i == 0:
                         XSHOT.v5_capable = False
                         return None
-                    raise RuntimeError(f"SETINPUT failed: {rep}")
+                    raise RuntimeError(f"SETINPUT failed at step {i}: {rep}")
                 touched_slots[slot_idx] = (hx == NEUTRAL_11)
                 if "ms" in st:
                     ms = max(0, min(10000, int(st["ms"])))
@@ -1102,16 +1145,18 @@ def handle_pilot(req):
         elif settle and req.get("post_wait_ms", 100) > 0:
             time.sleep(min(1000, int(req.get("post_wait_ms", 100))) / 1000.0)
 
-        # Check if overall screen hash stayed identical to start
-        if stop_reason == "wall" and trace and len(trace) >= 2 and p["hash"] == base_hash:
-            stop_reason = "wall_no_move"
+        # Check if overall screen hash stayed identical or never exceeded wall_pct (particle noise)
+        if stop_reason == "wall" and trace and len(trace) >= 2:
+            max_step_pct = max(t["pct"] for t in trace[1:])
+            if p["hash"] == base_hash or max_step_pct <= wall_pct:
+                stop_reason = "wall_no_move"
 
     elif mode == "tap_until":
         hx = encode_report11(req)
         is_dash = (int(addr, 16) == SLOT0_ADDR)
         max_taps = max(1, min(30, int(req.get("max_taps", 8))))
-        hold_ms = max(40, min(2000, int(req.get("hold_ms", 110 if is_dash else 220))))
-        wait_ms = max(40, min(2000, int(req.get("wait_ms", 130 if is_dash else 250))))
+        hold_ms = max(40, min(2000, int(req.get("hold_ms", 110 if is_dash else 300))))
+        wait_ms = max(40, min(2000, int(req.get("wait_ms", 130 if is_dash else 300))))
         stop_on = {str(x).strip().lower() for x in (req.get("stop_on") or ["no_change", "big_change"])}
         no_change_pct = float(req.get("no_change_pct", 0.6))
         big_change_pct = float(req.get("big_change_pct", 40.0))
