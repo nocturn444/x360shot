@@ -49,10 +49,15 @@
 #define REG_D1GRPH_X_END     0x184Du
 #define REG_D1GRPH_Y_END     0x184Eu
 
-#define WI_SLOT0_ADDR        0x81C22210u
-#define WI_SLOT1_ADDR        0x81C22224u
-#define WI_SLOT_STRIDE       0x14u
-#define WI_MAX_SLOTS         4u
+#define WI_DEFAULT_SLOT0_ADDR 0x81C22210u
+#define WI_SCAN_START_ADDR    0x81C18000u
+#define WI_SCAN_END_ADDR      0x81C38000u
+#define WI_SLOT_STRIDE        0x14u
+#define WI_MAX_SLOTS          4u
+
+static uint32_t g_wi_slot0_addr = WI_DEFAULT_SLOT0_ADDR;
+static uint32_t g_wi_last_scan_tb = 0u;
+static bool g_wi_scanned_once = false;
 
 #define STRIP_RAW_MAX        65536u
 #define MAX_TILES            2048u
@@ -1320,9 +1325,21 @@ static bool handle_fps(int32_t sock, uint32_t dur_ms)
 	uint32_t last_flip_tb = t_start;
 	uint32_t flips = 0u, min_dt = 0xFFFFFFFFu, max_dt = 0u;
 	uint32_t last_pkt = 0u, first_pkt = 0u;
-	bool pkt_ok = MmIsAddressValid((const void *)(uintptr_t)(WI_SLOT1_ADDR + 12u));
+	uint32_t p1_slot_addr = g_wi_slot0_addr + WI_SLOT_STRIDE;
+	for (uint32_t slot = 0; slot < WI_MAX_SLOTS; slot++) {
+		uint32_t sa = g_wi_slot0_addr + slot * WI_SLOT_STRIDE;
+		if (range_valid(sa, 20u)) {
+			const volatile uint8_t *sp = (const volatile uint8_t *)(uintptr_t)sa;
+			uint32_t st = ((uint32_t)sp[16] << 24) | ((uint32_t)sp[17] << 16) | ((uint32_t)sp[18] << 8) | sp[19];
+			if (st == 1u && sp[11] == 0u) {
+				p1_slot_addr = sa;
+				break;
+			}
+		}
+	}
+	bool pkt_ok = range_valid(p1_slot_addr + 12u, 4u);
 	if (pkt_ok) {
-		const uint8_t *p = (const uint8_t *)(uintptr_t)(WI_SLOT1_ADDR + 12u);
+		const uint8_t *p = (const uint8_t *)(uintptr_t)(p1_slot_addr + 12u);
 		first_pkt = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 		last_pkt = first_pkt;
 	}
@@ -1342,7 +1359,7 @@ static bool handle_fps(int32_t sock, uint32_t dur_ms)
 		sleep_ms(1u);
 	}
 	if (pkt_ok) {
-		const uint8_t *p = (const uint8_t *)(uintptr_t)(WI_SLOT1_ADDR + 12u);
+		const uint8_t *p = (const uint8_t *)(uintptr_t)(p1_slot_addr + 12u);
 		last_pkt = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 	}
 	uint32_t elapsed_us = (read_tb_low() - t_start) / TICKS_PER_US;
@@ -1386,10 +1403,77 @@ static bool handle_prof(int32_t sock)
 	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
 }
 
+static uint32_t wi_score_base(uint32_t addr)
+{
+	if ((addr & 3u) != 0u || !range_valid(addr, WI_MAX_SLOTS * WI_SLOT_STRIDE))
+		return 0u;
+	uint8_t ui_mask = 0u;
+	uint32_t active = 0u, pkt_pos = 0u, neutral_bonus = 0u;
+	for (uint32_t slot = 0u; slot < WI_MAX_SLOTS; slot++) {
+		const volatile uint8_t *sp = (const volatile uint8_t *)(uintptr_t)(addr + slot * WI_SLOT_STRIDE);
+		uint32_t st = ((uint32_t)sp[16] << 24) | ((uint32_t)sp[17] << 16) | ((uint32_t)sp[18] << 8) | sp[19];
+		if (st == 0u) {
+			for (uint32_t i = 0u; i < 16u; i++) {
+				if (sp[i] != 0u) return 0u;
+			}
+			continue;
+		}
+		if (st != 1u) return 0u;
+		uint8_t rid = sp[0];
+		uint8_t pad10 = sp[10];
+		uint8_t ui = sp[11];
+		if (rid > 3u || pad10 != 0u || ui >= 4u) return 0u;
+		if (ui_mask & (1u << ui)) return 0u;
+		ui_mask |= (uint8_t)(1u << ui);
+		uint32_t pkt = ((uint32_t)sp[12] << 24) | ((uint32_t)sp[13] << 16) | ((uint32_t)sp[14] << 8) | sp[15];
+		active++;
+		if (pkt > 0u) pkt_pos++;
+		if (sp[1] == 0x80u && sp[2] == 0x7Fu && sp[3] == 0x80u && sp[4] == 0x7Fu)
+			neutral_bonus += 4u;
+		if ((sp[5] & 0x0Fu) == 0x08u)
+			neutral_bonus += 2u;
+		if (rid == slot)
+			neutral_bonus += 1u;
+	}
+	if (active == 0u) return 0u;
+	if (pkt_pos == 0u && active < 2u) return 0u;
+	return active * 100u + pkt_pos * 20u + neutral_bonus;
+}
+
+static bool wi_auto_discover(bool force)
+{
+	if (!force && wi_score_base(g_wi_slot0_addr) > 0u)
+		return true;
+	uint32_t now_tb = read_tb_low();
+	if (!force && g_wi_scanned_once && ((now_tb - g_wi_last_scan_tb) / TICKS_PER_US) < 2000000u)
+		return false;
+	g_wi_scanned_once = true;
+	g_wi_last_scan_tb = now_tb;
+
+	uint32_t best_addr = 0u, best_score = 0u;
+	for (uint32_t a = WI_SCAN_START_ADDR; a + WI_MAX_SLOTS * WI_SLOT_STRIDE <= WI_SCAN_END_ADDR; a += 4u) {
+		uint32_t sc = wi_score_base(a);
+		if (sc == 0u) continue;
+		/* Avoid picking slot1..slot3 when slot0 sits immediately before. */
+		if (a >= WI_SCAN_START_ADDR + WI_SLOT_STRIDE && wi_score_base(a - WI_SLOT_STRIDE) >= sc)
+			continue;
+		if (sc > best_score) {
+			best_score = sc;
+			best_addr = a;
+		}
+	}
+	if (best_addr != 0u) {
+		g_wi_slot0_addr = best_addr;
+		return true;
+	}
+	return false;
+}
+
 /* Zero-image STATE probe: reads display regs + WirelessInput360 controller structs directly from RAM. */
 static bool handle_state(int32_t sock)
 {
 	uint32_t t0 = read_tb_low();
+	(void)wi_auto_discover(false);
 	uint32_t d1_addr = GPU_MMIO_BASE[REG_D1GRPH_ADDR];
 	uint32_t d1_x = GPU_MMIO_BASE[REG_D1GRPH_X_END];
 	uint32_t d1_y = GPU_MMIO_BASE[REG_D1GRPH_Y_END];
@@ -1400,13 +1484,14 @@ static bool handle_state(int32_t sock)
 	sb_str(&sb, " fid="); sb_u32(&sb, g_last_frame_id);
 	sb_str(&sb, " dgen="); sb_u32(&sb, g_dict_gen);
 	for (uint32_t slot = 0; slot < WI_MAX_SLOTS; slot++) {
-		uint32_t sa = WI_SLOT0_ADDR + slot * WI_SLOT_STRIDE;
-		if (MmIsAddressValid((const void *)(uintptr_t)sa)) {
+		uint32_t sa = g_wi_slot0_addr + slot * WI_SLOT_STRIDE;
+		if (range_valid(sa, 20u)) {
 			const uint8_t *sp = (const uint8_t *)(uintptr_t)sa;
 			sb_str(&sb, " s"); sb_u32(&sb, slot); sb_str(&sb, "=");
 			for (uint32_t i = 0; i < 20u; i++) sb_hex_byte(&sb, sp[i]);
 		}
 	}
+	sb_str(&sb, " wi="); sb_hex32(&sb, g_wi_slot0_addr);
 	uint32_t dt_us = (read_tb_low() - t0) / TICKS_PER_US;
 	sb_str(&sb, " state_us="); sb_u32(&sb, dt_us);
 	sb_str(&sb, "\n");
@@ -1532,7 +1617,8 @@ static bool handle_setinput(int32_t sock, uint32_t slot, const char *hex22)
 		static const char e[] = "ERR BAD_ARG\n";
 		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
 	}
-	uint32_t addr = WI_SLOT0_ADDR + slot * WI_SLOT_STRIDE;
+	(void)wi_auto_discover(false);
+	uint32_t addr = g_wi_slot0_addr + slot * WI_SLOT_STRIDE;
 	if (!range_valid(addr, 20u)) {
 		static const char e[] = "ERR NO_SLOT\n";
 		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
@@ -1571,7 +1657,8 @@ static bool handle_press(int32_t sock, uint32_t slot, const char *hex22,
 	if (max_ms > 5000u) max_ms = 5000u;
 	if (wait_ms > 5000u) wait_ms = 5000u;
 
-	uint32_t addr = WI_SLOT0_ADDR + slot * WI_SLOT_STRIDE;
+	(void)wi_auto_discover(false);
+	uint32_t addr = g_wi_slot0_addr + slot * WI_SLOT_STRIDE;
 	if (!range_valid(addr, 20u)) {
 		static const char e[] = "ERR NO_SLOT\n";
 		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
@@ -1735,6 +1822,48 @@ static bool handle_tilehash(int32_t sock, bool force_reset)
 	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
 }
 
+static bool parse_hex32(const char *s, uint32_t *out)
+{
+	if (!s || !out) return false;
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+	uint32_t len = my_strlen(s);
+	if (len == 0u || len > 8u) return false;
+	uint32_t v = 0u;
+	for (uint32_t i = 0u; i < len; i++) {
+		int nib = hex_nibble(s[i]);
+		if (nib < 0) return false;
+		v = (v << 4) | (uint32_t)nib;
+	}
+	*out = v;
+	return true;
+}
+
+static bool handle_wibase(int32_t sock, uint32_t nt, char **toks)
+{
+	bool found = (wi_score_base(g_wi_slot0_addr) > 0u);
+	if (nt >= 2u) {
+		if (my_streq(toks[1], "auto")) {
+			found = wi_auto_discover(true);
+		} else {
+			uint32_t addr = 0u;
+			if (!parse_hex32(toks[1], &addr) || (addr & 3u) != 0u ||
+			    addr < 0x81C00000u || addr > 0x81C40000u - WI_MAX_SLOTS * WI_SLOT_STRIDE) {
+				static const char e[] = "ERR BAD_ADDR\n";
+				return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
+			}
+			g_wi_slot0_addr = addr;
+			g_wi_scanned_once = true;
+			found = (wi_score_base(g_wi_slot0_addr) > 0u);
+		}
+	}
+	strbuf_t sb;
+	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
+	sb_str(&sb, "OK v=5 wi="); sb_hex32(&sb, g_wi_slot0_addr);
+	sb_str(&sb, " ok="); sb_u32(&sb, found ? 1u : 0u);
+	sb_str(&sb, "\n");
+	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
+}
+
 static bool handle_info(int32_t sock)
 {
 	fb_probe_t fb;
@@ -1754,6 +1883,7 @@ static bool handle_info(int32_t sock)
 	sb_str(&sb, " dict_slots="); sb_u32(&sb, DICT_SLOTS);
 	sb_str(&sb, " dgen="); sb_u32(&sb, g_dict_gen);
 	sb_str(&sb, " fid="); sb_u32(&sb, g_last_frame_id);
+	sb_str(&sb, " wi="); sb_hex32(&sb, g_wi_slot0_addr);
 	sb_str(&sb, "\n");
 	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
 }
@@ -1780,6 +1910,8 @@ static bool handle_client(int32_t sock, bool *want_unload)
 			if (!handle_prof(sock)) break;
 		} else if (my_streq(toks[0], "STATE")) {
 			if (!handle_state(sock)) break;
+		} else if (my_streq(toks[0], "WIBASE")) {
+			if (!handle_wibase(sock, nt, toks)) break;
 		} else if (my_streq(toks[0], "TILEHASH")) {
 			bool reset = (nt >= 2u && my_streq(toks[1], "reset"));
 			if (!handle_tilehash(sock, reset)) break;

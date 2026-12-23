@@ -53,11 +53,91 @@ HEX_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{8}$")
 HEX_DATA_RE = re.compile(r"^[0-9a-fA-F]+$")
 SETMEM_ADDR_RE = re.compile(r"\baddr=(?:0x)?([0-9a-fA-F]+)", re.IGNORECASE)
 
-SLOT0_ADDR = 0x81C22210
-SLOT1_ADDR = 0x81C22224
-SLOT_ADDR_LIST = [0x81C22210, 0x81C22224, 0x81C22238, 0x81C2224C]
+WI_BASE_MIN = 0x81C00000
+WI_BASE_MAX = 0x81C40000 - 80
+WI_SCAN_START = 0x81C18000
+WI_SCAN_END = 0x81C38000
+WI_SLOT_STRIDE = 0x14
+_WI_LOCK = threading.Lock()
+_WI_LAST_SCAN = 0.0
+
+SLOT0_ADDR = int(os.environ.get("WI_SLOT0_ADDR", "0x81C22210"), 0)
+SLOT1_ADDR = SLOT0_ADDR + WI_SLOT_STRIDE
+SLOT_ADDR_LIST = [SLOT0_ADDR + i * WI_SLOT_STRIDE for i in range(4)]
 WI_SLOT_ADDRS = set(SLOT_ADDR_LIST)
 ADDR_TO_SLOT = {a: i for i, a in enumerate(SLOT_ADDR_LIST)}
+
+
+def set_wi_base(addr_int):
+    """Update WirelessInput360 connectedControllers[4] base atomically within plugin bounds."""
+    global SLOT0_ADDR, SLOT1_ADDR, SLOT_ADDR_LIST, WI_SLOT_ADDRS, ADDR_TO_SLOT
+    if not isinstance(addr_int, int) or (addr_int & 3) != 0:
+        raise ValueError(f"invalid WI base alignment: {addr_int!r}")
+    if addr_int < WI_BASE_MIN or addr_int > WI_BASE_MAX:
+        raise ValueError(f"WI base out of bounds: 0x{addr_int:08x}")
+    with _WI_LOCK:
+        if addr_int == SLOT0_ADDR:
+            return SLOT0_ADDR
+        SLOT0_ADDR = addr_int
+        SLOT1_ADDR = addr_int + WI_SLOT_STRIDE
+        SLOT_ADDR_LIST = [addr_int + i * WI_SLOT_STRIDE for i in range(4)]
+        WI_SLOT_ADDRS = set(SLOT_ADDR_LIST)
+        ADDR_TO_SLOT = {a: i for i, a in enumerate(SLOT_ADDR_LIST)}
+        return SLOT0_ADDR
+
+
+def _score_wi_buf_offset(buf, off):
+    if off < 0 or off + 80 > len(buf):
+        return 0
+    seen_ui = set()
+    active = 0
+    pkt_pos = 0
+    bonus = 0
+    for i in range(4):
+        s = off + i * 20
+        st = struct.unpack_from(">I", buf, s + 16)[0]
+        if st == 0:
+            if any(buf[s:s + 16]):
+                return 0
+            continue
+        if st != 1:
+            return 0
+        rid = buf[s]
+        pad10 = buf[s + 10]
+        ui = buf[s + 11]
+        if rid > 3 or pad10 != 0 or ui >= 4 or ui in seen_ui:
+            return 0
+        seen_ui.add(ui)
+        pkt = struct.unpack_from(">I", buf, s + 12)[0]
+        active += 1
+        if pkt > 0:
+            pkt_pos += 1
+        if buf[s + 1:s + 5] == b"\x80\x7f\x80\x7f":
+            bonus += 4
+        if (buf[s + 5] & 0x0F) == 0x08:
+            bonus += 2
+        if rid == i:
+            bonus += 1
+    if active == 0 or (pkt_pos == 0 and active < 2):
+        return 0
+    return active * 100 + pkt_pos * 20 + bonus
+
+
+def find_wi_slot0_in_buf(buf, base_addr):
+    """Return best (addr_int, score) for WirelessInput360 connectedControllers[4] in buf."""
+    best_addr = None
+    best_score = 0
+    limit = len(buf) - 80
+    for off in range(0, limit + 1, 4):
+        sc = _score_wi_buf_offset(buf, off)
+        if sc == 0:
+            continue
+        if off >= 20 and _score_wi_buf_offset(buf, off - 20) >= sc:
+            continue
+        if sc > best_score:
+            best_score = sc
+            best_addr = base_addr + off
+    return best_addr, best_score
 
 VALID_BUTTONS = {
     "up", "dpad_up", "right", "dpad_right", "down", "dpad_down", "left", "dpad_left",
@@ -98,9 +178,9 @@ def resolve_target_addr(target):
     if t in ("aurora", "dash", "dashboard", "slot0", "s0"):
         return f"0x{SLOT0_ADDR:08x}"
     if t in ("slot2", "s2"):
-        return "0x81c22238"
+        return f"0x{SLOT_ADDR_LIST[2]:08x}"
     if t in ("slot3", "s3"):
-        return "0x81c2224c"
+        return f"0x{SLOT_ADDR_LIST[3]:08x}"
     if HEX_ADDR_RE.match(t):
         return t
     raise ValueError(f"unknown target {target!r}")
@@ -207,8 +287,69 @@ def _read_all_wi_slots_xbdm():
     return slots
 
 
+def _sync_wi_base_from_kv(kv):
+    raw_wi = kv.get("wi")
+    if not raw_wi:
+        return None
+    try:
+        return set_wi_base(int(raw_wi, 16))
+    except Exception:
+        return None
+
+
+def discover_wi_base(force=False):
+    """Locate WirelessInput360 connectedControllers[4] via x360shot WIBASE auto or xbdm scan."""
+    global _WI_LAST_SCAN
+    now = time.monotonic()
+    if not force and (now - _WI_LAST_SCAN) < 2.0:
+        return SLOT0_ADDR
+    _WI_LAST_SCAN = now
+
+    # Fast path: ask x360shot v5+ plugin in LAN (<1 ms).
+    try:
+        rep = XSHOT.text_cmd("WIBASE auto")
+        if rep.startswith("OK"):
+            kv = parse_kv_line(rep)
+            synced = _sync_wi_base_from_kv(kv)
+            if synced is not None and kv.get("ok") == "1":
+                return synced
+    except Exception:
+        pass
+
+    # Fallback: scan WirelessInput360 .data window via xbdm getmem (4 KB chunks with 80 B overlap).
+    best_addr = None
+    best_score = 0
+    chunk_sz = 4096
+    step = chunk_sz - 80
+    for addr in range(WI_SCAN_START, WI_SCAN_END, step):
+        read_len = min(chunk_sz, WI_SCAN_END - addr)
+        if read_len < 80:
+            break
+        try:
+            res = xbdm_cmd(f"getmem addr=0x{addr:08x} length={read_len}")
+        except Exception:
+            continue
+        if not res.get("status", "").startswith("202-"):
+            continue
+        hx = "".join(line.strip() for line in res.get("lines", []))
+        try:
+            raw = bytes.fromhex(hx)
+        except ValueError:
+            continue
+        cand, sc = find_wi_slot0_in_buf(raw, addr)
+        if cand is not None and sc > best_score:
+            best_score = sc
+            best_addr = cand
+    if best_addr is not None:
+        return set_wi_base(best_addr)
+    return SLOT0_ADDR
+
+
 def resolve_dynamic_target_addr(target, state_reply=None, fallback_addr=None):
     """Resolve logical target ('game'/'p1' -> ui=0, 'aurora'/'dash' -> ui=1) by scanning active slots."""
+    if state_reply:
+        _sync_wi_base_from_kv(parse_kv_line(state_reply))
+
     t = str(target).strip().lower()
     if t in ("game", "p1"):
         want_ui = 0
@@ -223,6 +364,18 @@ def resolve_dynamic_target_addr(target, state_reply=None, fallback_addr=None):
     for idx, info in sorted(slots.items()):
         if info["status"] == 1 and info["user_index"] == want_ui:
             return f"0x{SLOT_ADDR_LIST[idx]:08x}", info["packet_number"]
+
+    # If no active slot was seen at the current base, WirelessInput360 may have shifted (e.g. v0.2.0).
+    if slots and not any(info["status"] == 1 for info in slots.values()):
+        old_base = SLOT0_ADDR
+        new_base = discover_wi_base(force=False)
+        if new_base != old_base:
+            all_slots = _read_all_wi_slots_xbdm()
+            for idx, info in sorted(all_slots.items()):
+                if info["status"] == 1 and info["user_index"] == want_ui:
+                    return f"0x{SLOT_ADDR_LIST[idx]:08x}", info["packet_number"]
+            slots = all_slots or slots
+            default_addr = f"0x{(SLOT1_ADDR if want_ui == 0 else SLOT0_ADDR):08x}"
 
     # If STATE didn't expose s2/s3 (v4d) and we saw active slots without want_ui, inspect slots 0..3 via xbdm
     if len(slots) < 4 and any(info["status"] == 1 for info in slots.values()):
@@ -1480,6 +1633,7 @@ class Handler(BaseHTTPRequestHandler):
                     ],
                     "setmem_restricted": not ALLOW_ANY_SETMEM,
                     "xshot_v5": XSHOT.v5_capable,
+                    "wi_base": f"0x{SLOT0_ADDR:08x}",
                 })
         if not self.auth_ok():
             return self.send_json(401, {"error": "unauthorized"})
@@ -1690,6 +1844,18 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send_json(400, {"error": str(e)})
 
+        if self.path == "/wi_base":
+            val = str(req.get("addr", "auto")).strip().lower()
+            try:
+                if val in ("", "auto"):
+                    addr = discover_wi_base(force=True)
+                elif HEX_ADDR_RE.match(val):
+                    addr = set_wi_base(int(val, 16))
+                else:
+                    return self.send_json(400, {"error": "addr must be 'auto' or 0xXXXXXXXX"})
+                return self.send_json(200, {"ok": True, "wi_base": f"0x{addr:08x}", "slots": [f"0x{a:08x}" for a in SLOT_ADDR_LIST]})
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
         if self.path != "/xbdm":
             return self.send_json(404, {"error": "not found"})
         cmd = req.get("cmd", "").strip()

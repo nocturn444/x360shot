@@ -656,6 +656,47 @@ class TestEndToEndV6Stack(unittest.TestCase):
         tr = SessionTracker()
         self.assertEqual(tr.loop_hamming, 2)
 
+    def test_wi_base_auto_discovery_shifted_v020(self):
+        mod, srv, _ = _load_bridge_v6(0, 0, "test")
+        old_base = mod.SLOT0_ADDR
+        try:
+            # Exact live WirelessInput360 signature (note reportId=0x01 on slot1)
+            s0 = bytes.fromhex("00807f807f08000000000001000438f300000001")
+            s1 = bytes.fromhex("01807f807f08000000000002000438be00000001")
+            s2 = bytes.fromhex("00807f807f08000000000000000438b400000001")
+            s3 = b"\x00" * 20
+            blob = bytearray(b"\xaa" * 0x200)
+            off = 0x120
+            blob[off:off + 80] = s0 + s1 + s2 + s3
+            chunk_base = 0x81C23300
+            found, score = mod.find_wi_slot0_in_buf(bytes(blob), chunk_base)
+            self.assertEqual(found, chunk_base + off)
+            self.assertGreater(score, 300)
+
+            # Out-of-bounds and unaligned rejected
+            with self.assertRaises(ValueError):
+                mod.set_wi_base(0x81000000)
+            with self.assertRaises(ValueError):
+                mod.set_wi_base(0x81C23422)
+
+            # Syncing wi= from STATE moves allowed setmem slots atomically
+            state = (
+                f"OK v=4 fb=0x1e309000 res=1280x720 fid=1 dgen=1 "
+                f"s0={s0.hex()} s1={s1.hex()} s2={s2.hex()} s3={s3.hex()} "
+                f"wi=0x{found:08x} state_us=12"
+            )
+            addr, pkt = mod.resolve_dynamic_target_addr("game", state_reply=state)
+            self.assertEqual(addr, f"0x{found + 0x28:08x}")
+            self.assertEqual(pkt, 0x000438B4)
+            mod.check_setmem_allowed(f"setmem addr=0x{found:08x} data=00")
+            with self.assertRaises(mod.ForbiddenError):
+                mod.check_setmem_allowed("setmem addr=0x81c22210 data=00")
+        finally:
+            mod.set_wi_base(old_base)
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
