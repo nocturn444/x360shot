@@ -1,0 +1,1742 @@
+#!/usr/bin/env python3
+"""
+Termux HTTPS bridge v6 for Xbox 360 (xbdm :730 + x360shot :731 + WirelessInput360).
+
+New in v6 (100% backwards-compatible with v4/v5 endpoints & x360shot v4d/v5):
+  - Persistent TCP connection to x360shot :731 (eliminates reconnect & accept poll latency).
+  - Auto-detects x360shot v5 (PRESS, SETINPUT, TILEHASH) with automatic fallback to v4d
+    (xbdm setmem + tiny 160x90 gray4 LAN probe).
+  - Fixes redundant double NEUTRAL_11 write in /seq when the last step already released.
+  - POST /act: single-RTT compound action (optional STATE poll check + steps/PRESS_SYNC
+    + LAN anti-black/settle check + final X3S1 screenshot + X-Act-Meta JSON header).
+  - POST /pilot: LAN-speed closed-loop controller (~10-20 Hz, 0 ms Cloudflare, 0 LLM):
+      * hold_until: hold stick/button until wall/still, room_change/fade, or timeout.
+      * tap_until: repeated menu taps until end-of-list (no_change) or screen transition.
+      * wait_settled: wait in LAN for black fades / loading animations to settle.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import socket
+import struct
+import threading
+import time
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+VERSION = 6
+XSHOT_PORT = int(os.environ.get("XSHOT_PORT", "731"))
+XSHOT_IDLE_CLOSE_S = float(os.environ.get("XSHOT_IDLE_CLOSE_S", "2.0"))
+XBOX_HOST = os.environ.get("XBOX360_HOST", "192.168.0.70")
+XBOX_PORT = int(os.environ.get("XBOX360_PORT", "730"))
+BIND_PORT = int(os.environ.get("BRIDGE_PORT", "8080"))
+PAD_PORT = int(os.environ.get("PAD_PORT", "3000"))
+ALLOW_ANY_PAD_IP = os.environ.get("ALLOW_ANY_PAD_IP", "0") == "1"
+ALLOW_ANY_SETMEM = os.environ.get("ALLOW_ANY_SETMEM", "0") == "1"
+
+LOCK = threading.Lock()
+XSHOT_LOCK = threading.Lock()
+STATE = {"paired_hash": None, "pending": None}
+STATE_LOCK = threading.Lock()
+SHOT_STATE = {"frame_id": 0, "prev_bgr": None, "w": 0, "h": 0, "raw_len": 0}
+PROBE_STATE = {"prev_raw": None, "w": 0, "h": 0}
+
+PAD_LOCK = threading.Lock()
+PAD = {"sock": None, "peer": None, "connected": False, "last_send": 0.0, "rumble": {}, "active_slots": set()}
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+NEUTRAL_11 = "00807f807f080000000000"
+HEX_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{8}$")
+HEX_DATA_RE = re.compile(r"^[0-9a-fA-F]+$")
+SETMEM_ADDR_RE = re.compile(r"\baddr=(?:0x)?([0-9a-fA-F]+)", re.IGNORECASE)
+
+SLOT0_ADDR = 0x81C22210
+SLOT1_ADDR = 0x81C22224
+SLOT_ADDR_LIST = [0x81C22210, 0x81C22224, 0x81C22238, 0x81C2224C]
+WI_SLOT_ADDRS = set(SLOT_ADDR_LIST)
+ADDR_TO_SLOT = {a: i for i, a in enumerate(SLOT_ADDR_LIST)}
+
+VALID_BUTTONS = {
+    "up", "dpad_up", "right", "dpad_right", "down", "dpad_down", "left", "dpad_left",
+    "x", "a", "b", "y",
+    "lb", "l1", "rb", "r1", "lt", "rt",
+    "back", "select", "start",
+    "ls", "l3", "rs", "r3",
+    "guide", "xbox", "ps",
+}
+INPUT_KEYS = {"btn", "press", "buttons", "hex", "lx", "ly", "rx", "ry", "lt", "rt", "neutral"}
+ALLOWED_SEQ_KEYS = {"cmd", "sleep_ms", "wait_ms", "hold_ms", "ms", "addr", "min_pkts"} | INPUT_KEYS
+
+
+class ForbiddenError(PermissionError):
+    pass
+
+
+def check_setmem_allowed(cmd):
+    if ALLOW_ANY_SETMEM:
+        return
+    if not cmd.lower().startswith("setmem"):
+        return
+    m = SETMEM_ADDR_RE.search(cmd)
+    if not m:
+        raise ForbiddenError("setmem missing valid addr=0xXXXXXXXX")
+    addr_val = int(m.group(1), 16)
+    if addr_val not in WI_SLOT_ADDRS:
+        raise ForbiddenError(
+            f"setmem restricted to WirelessInput360 slots (got 0x{addr_val:08x}; "
+            "set ALLOW_ANY_SETMEM=1 to allow arbitrary addresses)"
+        )
+
+
+def resolve_target_addr(target):
+    t = str(target).strip().lower()
+    if t in ("game", "p1", "slot1", "s1"):
+        return f"0x{SLOT1_ADDR:08x}"
+    if t in ("aurora", "dash", "dashboard", "slot0", "s0"):
+        return f"0x{SLOT0_ADDR:08x}"
+    if t in ("slot2", "s2"):
+        return "0x81c22238"
+    if t in ("slot3", "s3"):
+        return "0x81c2224c"
+    if HEX_ADDR_RE.match(t):
+        return t
+    raise ValueError(f"unknown target {target!r}")
+
+
+def addr_to_slot_index(addr_hex):
+    try:
+        return ADDR_TO_SLOT.get(int(addr_hex, 16))
+    except ValueError:
+        return None
+
+
+def detect_lan_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((XBOX_HOST, XBOX_PORT))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "unknown"
+
+
+def recv_line(r):
+    line = r.readline()
+    if not line:
+        raise ConnectionError("EOF from xbdm")
+    return line.rstrip(b"\r\n").decode("latin1")
+
+
+def recv_exact(r, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = r.read(n - len(buf))
+        if not chunk:
+            raise ConnectionError(f"Short read {len(buf)}/{n}")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def parse_kv_line(line):
+    out = {}
+    for tok in line.strip().split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+    return out
+
+
+def parse_slot_pkt_from_state(state_reply, slot_idx):
+    kv = parse_kv_line(state_reply)
+    hx = kv.get(f"s{slot_idx}")
+    if not hx or len(hx) < 32:
+        return None
+    try:
+        raw = bytes.fromhex(hx)
+        return struct.unpack(">I", raw[12:16])[0]
+    except Exception:
+        return None
+
+
+def _parse_slot_bytes(raw):
+    if len(raw) < 20:
+        return None
+    return {
+        "user_index": raw[11],
+        "packet_number": struct.unpack(">I", raw[12:16])[0],
+        "status": struct.unpack(">I", raw[16:20])[0],
+    }
+
+
+def parse_slots_from_state(state_reply):
+    """Parse all s0..s3 slot dicts present in a x360shot STATE reply."""
+    kv = parse_kv_line(state_reply)
+    slots = {}
+    for idx in range(4):
+        hx = kv.get(f"s{idx}")
+        if not hx or len(hx) < 40:
+            continue
+        try:
+            info = _parse_slot_bytes(bytes.fromhex(hx))
+            if info is not None:
+                slots[idx] = info
+        except Exception:
+            continue
+    return slots
+
+
+def _read_all_wi_slots_xbdm():
+    """Fallback for x360shot v4d (which only exposes s0/s1 in STATE): read 80 bytes for slots 0..3."""
+    res = xbdm_cmd(f"getmem addr=0x{SLOT0_ADDR:08x} length=80")
+    if not res.get("status", "").startswith("202-"):
+        return {}
+    hx = "".join(line.strip() for line in res.get("lines", []))
+    try:
+        raw = bytes.fromhex(hx)
+    except ValueError:
+        return {}
+    slots = {}
+    for idx in range(4):
+        info = _parse_slot_bytes(raw[idx * 20:(idx + 1) * 20])
+        if info is not None:
+            slots[idx] = info
+    return slots
+
+
+def resolve_dynamic_target_addr(target, state_reply=None, fallback_addr=None):
+    """Resolve logical target ('game'/'p1' -> ui=0, 'aurora'/'dash' -> ui=1) by scanning active slots."""
+    t = str(target).strip().lower()
+    if t in ("game", "p1"):
+        want_ui = 0
+        default_addr = fallback_addr or f"0x{SLOT1_ADDR:08x}"
+    elif t in ("aurora", "dash", "dashboard"):
+        want_ui = 1
+        default_addr = fallback_addr or f"0x{SLOT0_ADDR:08x}"
+    else:
+        return resolve_target_addr(fallback_addr or target), None
+
+    slots = parse_slots_from_state(state_reply) if state_reply else {}
+    for idx, info in sorted(slots.items()):
+        if info["status"] == 1 and info["user_index"] == want_ui:
+            return f"0x{SLOT_ADDR_LIST[idx]:08x}", info["packet_number"]
+
+    # If STATE didn't expose s2/s3 (v4d) and we saw active slots without want_ui, inspect slots 0..3 via xbdm
+    if len(slots) < 4 and any(info["status"] == 1 for info in slots.values()):
+        all_slots = _read_all_wi_slots_xbdm()
+        for idx, info in sorted(all_slots.items()):
+            if info["status"] == 1 and info["user_index"] == want_ui:
+                return f"0x{SLOT_ADDR_LIST[idx]:08x}", info["packet_number"]
+        slots = all_slots or slots
+
+    fb_idx = addr_to_slot_index(default_addr)
+    fb_pkt = slots[fb_idx]["packet_number"] if fb_idx in slots else None
+    return default_addr, fb_pkt
+
+
+class XShotPool:
+    """Persistent, auto-reconnecting TCP client for x360shot :731 with idle release."""
+
+    def __init__(self):
+        self._sock = None
+        self._r = None
+        self._idle_timer = None
+        self._last_used = 0.0
+        self.v5_capable = None  # None=unknown, True/False once probed
+
+    def _cancel_timer_locked(self):
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _close_locked(self):
+        self._cancel_timer_locked()
+        if self._r is not None:
+            try:
+                self._r.close()
+            except OSError:
+                pass
+            self._r = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def close(self):
+        with XSHOT_LOCK:
+            self._close_locked()
+
+    def _idle_close(self):
+        with XSHOT_LOCK:
+            if self._sock is None:
+                self._idle_timer = None
+                return
+            idle_for = time.monotonic() - self._last_used
+            delay = XSHOT_IDLE_CLOSE_S
+            if delay <= 0 or idle_for >= delay - 0.05:
+                self._close_locked()
+            else:
+                self._idle_timer = threading.Timer(delay - idle_for, self._idle_close)
+                self._idle_timer.daemon = True
+                self._idle_timer.start()
+
+    def _finish_call_locked(self):
+        delay = XSHOT_IDLE_CLOSE_S
+        self._last_used = time.monotonic()
+        self._cancel_timer_locked()
+        if delay <= 0:
+            self._close_locked()
+        elif self._sock is not None:
+            t = threading.Timer(delay, self._idle_close)
+            t.daemon = True
+            self._idle_timer = t
+            t.start()
+
+    def _ensure_locked(self, timeout=10.0):
+        self._cancel_timer_locked()
+        if self._sock is None:
+            s = socket.create_connection((XBOX_HOST, XSHOT_PORT), timeout=timeout)
+            s.settimeout(timeout)
+            try:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            self._sock = s
+            self._r = s.makefile("rb")
+        else:
+            self._sock.settimeout(timeout)
+        return self._sock, self._r
+
+    def text_cmd(self, cmd, timeout=8.0):
+        line_bytes = (cmd.strip() + "\n").encode("ascii")
+        with XSHOT_LOCK:
+            for attempt in range(2):
+                try:
+                    s, r = self._ensure_locked(timeout=timeout)
+                    s.sendall(line_bytes)
+                    raw = r.readline()
+                    if not raw:
+                        raise ConnectionError("EOF from x360shot")
+                    rep = raw.decode("latin1", errors="replace").rstrip("\r\n")
+                    if cmd.strip() == "PING":
+                        self.v5_capable = ("v5" in rep)
+                    if cmd.strip() == "UNLOAD":
+                        self._close_locked()
+                        self.v5_capable = None
+                    else:
+                        self._finish_call_locked()
+                    return rep
+                except OSError:
+                    self._close_locked()
+                    if attempt == 1:
+                        raise
+        raise ConnectionError("xshot text_cmd unreachable")
+
+    def fetch_shot(self, cmd, timeout=10.0):
+        line_bytes = (cmd.strip() + "\n").encode("ascii")
+        with XSHOT_LOCK:
+            for attempt in range(2):
+                t0 = time.monotonic()
+                try:
+                    s, r = self._ensure_locked(timeout=timeout)
+                    s.sendall(line_bytes)
+                    hdr = recv_exact(r, 28)
+                    if hdr[:4] != b"X3S1":
+                        raise RuntimeError(f"bad magic {hdr[:4]!r}")
+                    status, fmt, out_w, out_h, comp, flags, raw_bytes, wire_bytes, cap_us = struct.unpack(
+                        ">HHHHHHIII", hdr[4:28]
+                    )
+                    out = bytearray(hdr)
+                    if status == 0:
+                        if comp == 0:
+                            out.extend(recv_exact(r, raw_bytes))
+                        elif comp == 1:
+                            while True:
+                                bh = recv_exact(r, 8)
+                                out.extend(bh)
+                                bl_raw, bl_comp = struct.unpack(">II", bh)
+                                if bl_raw == 0 and bl_comp == 0:
+                                    out.extend(recv_exact(r, 4))
+                                    break
+                                if bl_comp > 2 * 1024 * 1024:
+                                    raise ValueError(f"bad block size {bl_comp}")
+                                out.extend(recv_exact(r, bl_comp))
+                    lan_ms = (time.monotonic() - t0) * 1000.0
+                    self._finish_call_locked()
+                    return bytes(out), {
+                        "X-XShot-Lan-Ms": f"{lan_ms:.1f}",
+                        "X-XShot-Status": status,
+                        "X-XShot-Size": f"{out_w}x{out_h}",
+                        "X-XShot-Raw": raw_bytes,
+                        "X-XShot-Wire": len(out),
+                    }
+                except (OSError, ConnectionError):
+                    self._close_locked()
+                    if attempt == 1:
+                        raise
+        raise ConnectionError("xshot fetch_shot unreachable")
+
+    def is_v5(self):
+        if self.v5_capable is not None:
+            return self.v5_capable
+        try:
+            rep = self.text_cmd("PING", timeout=3.0)
+            self.v5_capable = ("v5" in rep)
+            return bool(self.v5_capable)
+        except Exception:
+            # Do not cache False on transient/unloaded plugin errors
+            return False
+
+
+XSHOT = XShotPool()
+
+
+def xshot_text(cmd):
+    return XSHOT.text_cmd(cmd)
+
+
+def xshot_fetch(cmd):
+    return XSHOT.fetch_shot(cmd)
+
+
+def xbdm_exec_on(s, r, cmd, raw_mode=None, data=b""):
+    s.sendall((cmd + "\r\n").encode("latin1"))
+    status = recv_line(r)
+    if status.startswith("202-"):
+        lines = []
+        while True:
+            ln = recv_line(r)
+            if ln == ".":
+                break
+            lines.append(ln)
+        return {"status": status, "lines": lines}
+    if status.startswith("203-"):
+        if raw_mode == "getfile":
+            size = struct.unpack("<I", recv_exact(r, 4))[0]
+            if size > 16 * 1024 * 1024:
+                raise ValueError(f"File too large: {size}")
+            return {"status": status, "size": size, "data_b64": base64.b64encode(recv_exact(r, size)).decode()}
+        if raw_mode == "screenshot":
+            hdr = recv_line(r)
+            kv = dict(p.split("=", 1) for p in hdr.split() if "=" in p)
+            size = int(kv["framebuffersize"], 0) if "framebuffersize" in kv else int(kv["pitch"], 0) * int(kv["height"], 0)
+            return {"status": status, "header": hdr, "size": size, "raw": recv_exact(r, size)}
+        s.settimeout(2)
+        buf = bytearray()
+        while len(buf) < 4 * 1024 * 1024:
+            try:
+                chunk = r.read1(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except socket.timeout:
+                break
+        s.settimeout(10)
+        return {"status": status, "data_b64": base64.b64encode(bytes(buf)).decode()}
+    if status.startswith("204-"):
+        if data:
+            s.sendall(data)
+        return {"status": recv_line(r), "lines": []}
+    return {"status": status, "lines": []}
+
+
+def xbdm_open():
+    s = socket.create_connection((XBOX_HOST, XBOX_PORT), timeout=10)
+    s.settimeout(10)
+    try:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    r = s.makefile("rb")
+    recv_line(r)
+    return s, r
+
+
+def xbdm_close(s, r):
+    try:
+        s.sendall(b"bye\r\n")
+    except OSError:
+        pass
+    try:
+        r.close()
+    except OSError:
+        pass
+    try:
+        s.close()
+    except OSError:
+        pass
+
+
+def xbdm_cmd(cmd, raw_mode=None, data=b""):
+    with LOCK:
+        s, r = xbdm_open()
+        try:
+            res = xbdm_exec_on(s, r, cmd, raw_mode=raw_mode, data=data)
+            if raw_mode == "screenshot" and "raw" in res:
+                raw = res.pop("raw")
+                res["data_b64"] = base64.b64encode(raw).decode()
+            return res
+        finally:
+            xbdm_close(s, r)
+
+
+def xbdm_screenshot_fast(fmt="zlib_bgr", delta=True, lvl=1, since=None):
+    lvl = max(0, min(9, int(lvl)))
+    with LOCK:
+        t0 = time.monotonic()
+        s, r = xbdm_open()
+        try:
+            res = xbdm_exec_on(s, r, "screenshot", raw_mode="screenshot")
+        finally:
+            xbdm_close(s, r)
+        t1 = time.monotonic()
+        if "raw" not in res:
+            raise RuntimeError(f"screenshot failed: {res.get('status')}")
+        raw = res["raw"]
+        hdr = res.get("header", "")
+        kv = dict(p.split("=", 1) for p in hdr.replace(",", " ").split() if "=" in p)
+        w = int(kv.get("width", "1280"), 0)
+        h = int(kv.get("height", "720"), 0)
+
+        if fmt == "raw":
+            mode = "raw_bgra"
+            payload = raw
+            fid = SHOT_STATE["frame_id"] + 1
+            SHOT_STATE.update({"frame_id": fid, "prev_bgr": None, "w": w, "h": h, "raw_len": len(raw)})
+            base_id = 0
+        elif fmt == "zlib":
+            mode = "full_zlib_bgra"
+            payload = zlib.compress(raw, lvl)
+            fid = SHOT_STATE["frame_id"] + 1
+            SHOT_STATE.update({"frame_id": fid, "prev_bgr": None, "w": w, "h": h, "raw_len": len(raw)})
+            base_id = 0
+        else:
+            n_px = len(raw) // 4
+            bgr = bytearray(n_px * 3)
+            bgr[0::3] = raw[0::4]
+            bgr[1::3] = raw[1::4]
+            bgr[2::3] = raw[2::4]
+            bgr_b = bytes(bgr)
+            if fmt == "raw_bgr":
+                mode = "raw_bgr"
+                payload = bgr_b
+                base_id = 0
+            else:
+                can_delta = (
+                    delta
+                    and since is not None
+                    and since == SHOT_STATE["frame_id"]
+                    and SHOT_STATE["prev_bgr"] is not None
+                    and len(SHOT_STATE["prev_bgr"]) == len(bgr_b)
+                    and SHOT_STATE["w"] == w
+                    and SHOT_STATE["h"] == h
+                )
+                payload = None
+                base_id = 0
+                if can_delta:
+                    prev = SHOT_STATE["prev_bgr"]
+                    xor_b = (int.from_bytes(bgr_b, "big") ^ int.from_bytes(prev, "big")).to_bytes(len(bgr_b), "big")
+                    z_delta = zlib.compress(xor_b, lvl)
+                    if len(z_delta) < 900_000:
+                        payload = z_delta
+                        mode = "delta_zlib_bgr"
+                        base_id = since
+                if payload is None:
+                    z_full = zlib.compress(bgr_b, lvl)
+                    payload = z_full
+                    mode = "full_zlib_bgr"
+                    base_id = 0
+            fid = SHOT_STATE["frame_id"] + 1
+            SHOT_STATE.update({"frame_id": fid, "prev_bgr": bgr_b, "w": w, "h": h, "raw_len": len(raw)})
+        t2 = time.monotonic()
+        return {
+            "payload": payload,
+            "mode": mode,
+            "header": hdr,
+            "frame_id": fid,
+            "base_id": base_id,
+            "raw_bytes": len(raw),
+            "lan_ms": (t1 - t0) * 1000.0,
+            "proc_ms": (t2 - t1) * 1000.0,
+        }
+
+
+def encode_report11(spec):
+    if spec.get("hex"):
+        hx = str(spec["hex"]).strip().lower()
+        if len(hx) != 22 or not HEX_DATA_RE.match(hx):
+            raise ValueError("hex must be 22 hex chars (11 bytes)")
+        return hx
+    if spec.get("neutral"):
+        return NEUTRAL_11
+
+    def ax(val, invert_zero=False):
+        if val is None:
+            return 0x7F if invert_zero else 0x80
+        v = max(-1.0, min(1.0, float(val)))
+        if invert_zero:
+            return max(0, min(255, int(round(127.0 - v * (127.0 if v >= 0 else 128.0)))))
+        return max(0, min(255, int(round(128.0 + v * 127.0))))
+
+    x = ax(spec.get("lx"))
+    y = ax(spec.get("ly"), invert_zero=True)
+    z = ax(spec.get("rx"))
+    rz = ax(spec.get("ry"), invert_zero=True)
+    btns = set()
+    for key in ("btn", "press"):
+        val = spec.get(key)
+        if val is None:
+            continue
+        if isinstance(val, list):
+            for b in val:
+                bn = str(b).strip().lower()
+                if bn not in VALID_BUTTONS:
+                    raise ValueError(f"unknown button {b!r}")
+                btns.add(bn)
+        else:
+            bn = str(val).strip().lower()
+            if bn not in VALID_BUTTONS:
+                raise ValueError(f"unknown button {val!r}")
+            btns.add(bn)
+    for b in spec.get("buttons", []) or []:
+        bn = str(b).strip().lower()
+        if bn not in VALID_BUTTONS:
+            raise ValueError(f"unknown button {b!r}")
+        btns.add(bn)
+
+    lt = max(0, min(255, int(spec.get("lt", 255 if "lt" in btns else 0))))
+    rt = max(0, min(255, int(spec.get("rt", 255 if "rt" in btns else 0))))
+    hat = 8
+    if "up" in btns or "dpad_up" in btns:
+        hat = 0
+    elif "right" in btns or "dpad_right" in btns:
+        hat = 2
+    elif "down" in btns or "dpad_down" in btns:
+        hat = 4
+    elif "left" in btns or "dpad_left" in btns:
+        hat = 6
+    b5 = hat
+    if "x" in btns:
+        b5 |= 0x10
+    if "a" in btns:
+        b5 |= 0x20
+    if "b" in btns:
+        b5 |= 0x40
+    if "y" in btns:
+        b5 |= 0x80
+    b6 = 0
+    if "lb" in btns or "l1" in btns:
+        b6 |= 0x01
+    if "rb" in btns or "r1" in btns:
+        b6 |= 0x02
+    if lt > 10:
+        b6 |= 0x04
+    if rt > 10:
+        b6 |= 0x08
+    if "back" in btns or "select" in btns:
+        b6 |= 0x10
+    if "start" in btns:
+        b6 |= 0x20
+    if "ls" in btns or "l3" in btns:
+        b6 |= 0x40
+    if "rs" in btns or "r3" in btns:
+        b6 |= 0x80
+    b7 = 0x01 if ("guide" in btns or "xbox" in btns or "ps" in btns) else 0x00
+    return f"00{x:02x}{y:02x}{z:02x}{rz:02x}{b5:02x}{b6:02x}{b7:02x}{lt:02x}{rt:02x}00"
+
+
+def encode_pad(spec):
+    if spec.get("raw_hex"):
+        return spec["raw_hex"].strip()
+    slot = int(spec.get("slot", 0))
+    if not (0 <= slot <= 3):
+        raise ValueError("slot must be 0..3")
+    if spec.get("disconnect"):
+        return f"1{slot}807f807f080000000000"
+    if spec.get("neutral"):
+        return f"0{slot}{NEUTRAL_11[2:]}"
+    rep = encode_report11(spec)
+    return f"0{slot}{rep[2:]}"
+
+
+def validate_seq_steps(steps, default_addr):
+    if not isinstance(steps, list) or not steps or len(steps) > 128:
+        raise ValueError("steps must be a non-empty list (<=128)")
+    validated = []
+    for i, st in enumerate(steps):
+        if not isinstance(st, dict) or not st:
+            raise ValueError(f"step {i} must be a non-empty dict")
+        unknown = set(st.keys()) - ALLOWED_SEQ_KEYS
+        if unknown:
+            raise ValueError(f"step {i} has unknown keys {sorted(unknown)}; allowed: {sorted(ALLOWED_SEQ_KEYS)}")
+        if "cmd" in st:
+            cmd = str(st["cmd"]).strip()
+            if not cmd or "\r" in cmd or "\n" in cmd:
+                raise ValueError(f"invalid cmd at step {i}")
+            check_setmem_allowed(cmd)
+            validated.append(("cmd", cmd, st))
+            continue
+        has_input = bool(INPUT_KEYS & set(st.keys()))
+        if "sleep_ms" in st and not has_input:
+            ms = int(st["sleep_ms"])
+            if ms < 0 or ms > 10000:
+                raise ValueError(f"sleep_ms out of range 0..10000 at step {i}")
+            validated.append(("sleep", ms, st))
+            continue
+        if not has_input:
+            raise ValueError(f"step {i} must contain 'cmd', 'sleep_ms', or an input key")
+        st_addr = str(st.get("addr", default_addr)).strip()
+        if not HEX_ADDR_RE.match(st_addr):
+            raise ValueError(f"invalid addr at step {i}")
+        if not ALLOW_ANY_SETMEM and int(st_addr, 16) not in WI_SLOT_ADDRS:
+            raise ForbiddenError(
+                f"step {i} addr {st_addr} restricted to WirelessInput360 slots (set ALLOW_ANY_SETMEM=1)"
+            )
+        hx = encode_report11(st)
+        validated.append(("input", (st_addr, hx), st))
+    return validated
+
+
+def lan_set_input(addr_hex, hx):
+    """Write 11-byte controller report via x360shot v5 SETINPUT when available, else xbdm setmem."""
+    slot_idx = addr_to_slot_index(addr_hex)
+    if slot_idx is not None and XSHOT.is_v5():
+        rep = xshot_text(f"SETINPUT {slot_idx} {hx}")
+        if rep.startswith("OK"):
+            return True
+        if "UNKNOWN" in rep:
+            XSHOT.v5_capable = False
+    xbdm_cmd(f"setmem addr={addr_hex} data={hx}")
+    return False
+
+
+def _try_run_steps_v5(validated, auto_neutral=True):
+    """Execute pure-input/sleep sequences via x360shot v5 PRESS/SETINPUT (0 xbdm sockets)."""
+    if not XSHOT.is_v5():
+        return None
+    for kind, val, _ in validated:
+        if kind == "cmd":
+            return None
+        if kind == "input" and addr_to_slot_index(val[0]) is None:
+            return None
+
+    t0 = time.monotonic()
+    total_sleep = 0.0
+    results = []
+    dpkt_sum = 0
+    touched_slots = {}
+    try:
+        for i, (kind, val, st) in enumerate(validated):
+            if kind == "sleep":
+                if val:
+                    total_sleep += val / 1000.0
+                    if total_sleep > 30.0:
+                        raise ValueError("total sleep budget >30s")
+                    time.sleep(val / 1000.0)
+                results.append({"i": i, "kind": "sleep", "ms": val})
+                continue
+
+            st_addr, hx = val
+            slot_idx = addr_to_slot_index(st_addr)
+            hold_ms = st.get("hold_ms")
+            if hold_ms is not None:
+                h_ms = max(0, min(5000, int(hold_ms)))
+                w_ms = max(0, min(10000, int(st.get("wait_ms", 0))))
+                # Respect hold_ms as a timed hold unless caller explicitly requests packet-sync via min_pkts
+                if "min_pkts" in st:
+                    min_pkts = max(0, min(60, int(st["min_pkts"])))
+                else:
+                    min_pkts = 0
+                total_sleep += (h_ms + w_ms) / 1000.0
+                if total_sleep > 30.0:
+                    raise ValueError("total sleep budget >30s")
+                rep = xshot_text(f"PRESS {slot_idx} {hx} {min_pkts} {h_ms} {w_ms}")
+                if not rep.startswith("OK"):
+                    if "UNKNOWN" in rep and i == 0:
+                        XSHOT.v5_capable = False
+                        return None
+                    raise RuntimeError(f"PRESS failed at step {i}: {rep}")
+                kv = parse_kv_line(rep)
+                dpkt = int(kv.get("dpkt", "0")) if kv.get("dpkt", "").isdigit() else 0
+                dpkt_sum += dpkt
+                touched_slots[slot_idx] = True  # already restored to neutral
+                results.append({
+                    "i": i, "kind": "press_sync", "addr": st_addr, "hex": hx,
+                    "dpkt": dpkt, "hold_ms": int(kv.get("hold_ms", h_ms)),
+                })
+            else:
+                rep = xshot_text(f"SETINPUT {slot_idx} {hx}")
+                if not rep.startswith("OK"):
+                    if "UNKNOWN" in rep and i == 0:
+                        XSHOT.v5_capable = False
+                        return None
+                    raise RuntimeError(f"SETINPUT failed at step {i}: {rep}")
+                touched_slots[slot_idx] = (hx == NEUTRAL_11)
+                if "ms" in st:
+                    ms = max(0, min(10000, int(st["ms"])))
+                    if ms:
+                        total_sleep += ms / 1000.0
+                        if total_sleep > 30.0:
+                            raise ValueError("total sleep budget >30s")
+                        time.sleep(ms / 1000.0)
+                results.append({"i": i, "kind": "input", "addr": st_addr, "hex": hx})
+    finally:
+        if auto_neutral:
+            for sidx, is_neutral in touched_slots.items():
+                if not is_neutral:
+                    try:
+                        xshot_text(f"SETINPUT {sidx} {NEUTRAL_11}")
+                    except Exception:
+                        pass
+
+    return {
+        "ok": True,
+        "steps": len(validated),
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        "results": results,
+        "used_press_sync": True,
+        "dpkt_sum": dpkt_sum,
+    }
+
+
+def run_seq(req, prefer_v5=False):
+    addr = resolve_target_addr(req.get("addr", req.get("target", f"0x{SLOT1_ADDR:08x}")))
+    steps = req.get("steps", [])
+    auto_neutral = bool(req.get("auto_neutral", True))
+    if auto_neutral and not ALLOW_ANY_SETMEM and int(addr, 16) not in WI_SLOT_ADDRS:
+        raise ForbiddenError(f"addr {addr} restricted to WirelessInput360 slots")
+    validated = validate_seq_steps(steps, addr)
+
+    if prefer_v5:
+        v5_res = _try_run_steps_v5(validated, auto_neutral=auto_neutral)
+        if v5_res is not None:
+            return v5_res
+
+    total_sleep = 0.0
+    results = []
+    neutral_state = {}
+    t0 = time.monotonic()
+    with LOCK:
+        s, r = xbdm_open()
+        try:
+            for i, (kind, val, st) in enumerate(validated):
+                if kind == "cmd":
+                    res = xbdm_exec_on(s, r, val)
+                    results.append({"i": i, "kind": "cmd", "res": res})
+                    w_ms = max(0, min(10000, int(st.get("wait_ms", 0))))
+                    if w_ms:
+                        total_sleep += w_ms / 1000.0
+                        if total_sleep > 30.0:
+                            raise ValueError("total sleep budget >30s")
+                        time.sleep(w_ms / 1000.0)
+                elif kind == "sleep":
+                    if val:
+                        total_sleep += val / 1000.0
+                        if total_sleep > 30.0:
+                            raise ValueError("total sleep budget >30s")
+                        time.sleep(val / 1000.0)
+                    results.append({"i": i, "kind": "sleep", "ms": val})
+                else:
+                    st_addr, hx = val
+                    xbdm_exec_on(s, r, f"setmem addr={st_addr} data={hx}")
+                    neutral_state[st_addr] = (hx == NEUTRAL_11)
+                    hold_ms = st.get("hold_ms")
+                    if hold_ms is not None:
+                        h_ms = max(0, min(5000, int(hold_ms)))
+                        if h_ms:
+                            total_sleep += h_ms / 1000.0
+                            if total_sleep > 30.0:
+                                raise ValueError("total sleep budget >30s")
+                            time.sleep(h_ms / 1000.0)
+                        xbdm_exec_on(s, r, f"setmem addr={st_addr} data={NEUTRAL_11}")
+                        neutral_state[st_addr] = True
+                        w_ms = max(0, min(10000, int(st.get("wait_ms", 0))))
+                        if w_ms:
+                            total_sleep += w_ms / 1000.0
+                            if total_sleep > 30.0:
+                                raise ValueError("total sleep budget >30s")
+                            time.sleep(w_ms / 1000.0)
+                    elif "ms" in st:
+                        ms = max(0, min(10000, int(st["ms"])))
+                        if ms:
+                            total_sleep += ms / 1000.0
+                            if total_sleep > 30.0:
+                                raise ValueError("total sleep budget >30s")
+                            time.sleep(ms / 1000.0)
+                    results.append({"i": i, "kind": "input", "addr": st_addr, "hex": hx})
+        finally:
+            if auto_neutral and (ALLOW_ANY_SETMEM or int(addr, 16) in WI_SLOT_ADDRS):
+                # Fix v5 double-neutral write: only write neutral for addresses not already neutral
+                dirty_addrs = [a for a, is_n in neutral_state.items() if not is_n]
+                if not neutral_state:
+                    dirty_addrs = [addr]
+                for da in dirty_addrs:
+                    try:
+                        xbdm_exec_on(s, r, f"setmem addr={da} data={NEUTRAL_11}")
+                    except Exception:
+                        pass
+            xbdm_close(s, r)
+    return {
+        "ok": True,
+        "steps": len(validated),
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        "results": results,
+        "used_press_sync": False,
+    }
+
+
+def lan_screen_probe(reset=False):
+    """
+    Fast LAN screen probe (~35-45 ms, stdlib only).
+    Uses x360shot v5 TILEHASH (0 image bytes) or falls back to tiny 160x90 gray4 raw (7.2 KB) on v4d.
+    Returns dict: {pct, luma, hash, bbox, first, ms, method}
+    """
+    t0 = time.monotonic()
+    if XSHOT.is_v5():
+        cmd = "TILEHASH reset" if reset else "TILEHASH"
+        rep = xshot_text(cmd)
+        if rep.startswith("OK"):
+            kv = parse_kv_line(rep)
+            pct = int(kv.get("pct_x10", "0")) / 10.0
+            luma = int(kv.get("luma", "128"))
+            bbox_s = kv.get("bbox", "none")
+            bbox = [int(x) for x in bbox_s.split(",")] if bbox_s != "none" and "," in bbox_s else None
+            return {
+                "pct": round(pct, 2),
+                "luma": luma,
+                "hash": kv.get("hash", ""),
+                "bbox": bbox,
+                "first": kv.get("first") == "1",
+                "ms": round((time.monotonic() - t0) * 1000.0, 1),
+                "method": "tilehash",
+            }
+        if "UNKNOWN" in rep:
+            XSHOT.v5_capable = False
+
+    # Fallback for x360shot v4d: 160x90 gray4 raw (scale=8 -> 7200 bytes)
+    payload, _ = xshot_fetch("SHOT full gray4 8 raw 1")
+    if len(payload) < 28 or payload[:4] != b"X3S1":
+        raise RuntimeError("Bad X3S1 probe header")
+    status, fmt, out_w, out_h, comp, flags, raw_bytes, _, _ = struct.unpack(">HHHHHHIII", payload[4:28])
+    if status != 0:
+        raise RuntimeError(f"Probe SHOT failed status={status}")
+    # Extract raw pixel bytes (comp=1 with 'U' single block in ext_mode)
+    raw = bytearray()
+    pos = 28
+    if comp == 0:
+        raw.extend(payload[pos:pos + raw_bytes])
+    else:
+        while pos + 8 <= len(payload):
+            bl_raw, bl_comp = struct.unpack(">II", payload[pos:pos + 8])
+            pos += 8
+            if bl_raw == 0 and bl_comp == 0:
+                break
+            raw.extend(payload[pos:pos + bl_comp])
+            pos += bl_comp
+    raw_b = bytes(raw)
+    n = len(raw_b)
+    if n == 0:
+        return {"pct": 0.0, "luma": 0, "hash": "", "bbox": None, "first": True, "ms": 0.0, "method": "gray4_probe"}
+
+    # Sample every 4th byte for luma (~1800 bytes -> <0.3 ms)
+    luma_sum = 0
+    luma_cnt = 0
+    for b in raw_b[::4]:
+        luma_sum += ((b >> 4) + (b & 0x0F)) * 17
+        luma_cnt += 2
+    avg_luma = int(luma_sum / luma_cnt) if luma_cnt else 0
+    fhash = hashlib.blake2b(raw_b, digest_size=8).hexdigest()
+
+    prev = PROBE_STATE["prev_raw"]
+    first = reset or prev is None or len(prev) != n or PROBE_STATE["w"] != out_w or PROBE_STATE["h"] != out_h
+    pct = 0.0
+    if not first:
+        # Compare 2-pixel bytes with tolerance >=2 gray4 levels (~34 luma) to ignore minor dithering
+        changed = 0
+        for a, b in zip(raw_b, prev):
+            if a != b:
+                if abs((a >> 4) - (b >> 4)) >= 2 or abs((a & 0x0F) - (b & 0x0F)) >= 2:
+                    changed += 1
+        pct = round((changed * 100.0) / n, 2)
+
+    PROBE_STATE["prev_raw"] = raw_b
+    PROBE_STATE["w"] = out_w
+    PROBE_STATE["h"] = out_h
+    return {
+        "pct": pct,
+        "luma": avg_luma,
+        "hash": fhash,
+        "bbox": None,
+        "first": first,
+        "ms": round((time.monotonic() - t0) * 1000.0, 1),
+        "method": "gray4_probe",
+    }
+
+
+def lan_wait_settled(max_ms=1200, poll_ms=120, black_luma=12, still_pct=2.0, stable_polls=1, reset_first=True):
+    """Wait in LAN until screen is not black and stops changing rapidly."""
+    t0 = time.monotonic()
+    max_s = max(0.0, min(15.0, max_ms / 1000.0))
+    poll_s = max(0.03, min(1.0, poll_ms / 1000.0))
+    black_skips = 0
+    polls = 0
+    stable = 0
+    last_probe = None
+
+    while True:
+        p = lan_screen_probe(reset=(reset_first and polls == 0))
+        polls += 1
+        last_probe = p
+        elapsed = time.monotonic() - t0
+        if p["luma"] < black_luma:
+            black_skips += 1
+            stable = 0
+        else:
+            if p["first"] and stable_polls <= 1:
+                # Non-black on first check and caller only needs anti-black settle
+                return {
+                    "settled": True, "polls": polls, "black_skips": black_skips,
+                    "settle_ms": round(elapsed * 1000.0, 1), "luma": p["luma"], "pct": p["pct"],
+                }
+            if not p["first"] and p["pct"] <= still_pct:
+                stable += 1
+                if stable >= stable_polls:
+                    return {
+                        "settled": True, "polls": polls, "black_skips": black_skips,
+                        "settle_ms": round(elapsed * 1000.0, 1), "luma": p["luma"], "pct": p["pct"],
+                    }
+            else:
+                stable = 0
+        if elapsed >= max_s:
+            return {
+                "settled": False, "polls": polls, "black_skips": black_skips,
+                "settle_ms": round(elapsed * 1000.0, 1),
+                "luma": last_probe["luma"] if last_probe else None,
+                "pct": last_probe["pct"] if last_probe else None,
+            }
+        sleep_left = min(poll_s, max(0.0, max_s - elapsed))
+        if sleep_left > 0.005:
+            time.sleep(sleep_left)
+
+
+def handle_act(req):
+    """
+    Single-RTT compound action:
+      optional STATE(before) -> steps (PRESS_SYNC or /seq) -> optional LAN settle -> STATE(after) -> X3S1 shot.
+    """
+    t0 = time.monotonic()
+    raw_target = req.get("target")
+    fallback_addr = req.get("addr")
+    steps = req.get("steps") or []
+    verify_poll = bool(req.get("verify_poll", True))
+    use_press_sync = bool(req.get("use_press_sync", True))
+    settle = bool(req.get("settle", True))
+    settle_max_ms = max(0, min(5000, int(req.get("settle_max_ms", 1000))))
+    settle_poll_ms = max(40, min(500, int(req.get("settle_poll_ms", 120))))
+    black_luma = max(0, min(60, int(req.get("black_luma", 12))))
+    still_pct = float(req.get("still_pct", 3.5))
+    stable_polls = max(1, min(5, int(req.get("stable_polls", 1))))
+    shot_cmd = req.get("shot_cmd", "SHOT full rgb565 1 rle 1")
+    want_shot = bool(shot_cmd) and str(shot_cmd).strip().lower() != "none"
+    if want_shot:
+        shot_cmd = str(shot_cmd).strip()
+        if not shot_cmd.startswith("SHOT ") or "\r" in shot_cmd or "\n" in shot_cmd:
+            raise ValueError(f"invalid shot_cmd: {shot_cmd!r}")
+
+    is_logical_target = str(raw_target or "").strip().lower() in ("game", "p1", "aurora", "dash", "dashboard")
+    state_before = None
+    if steps and (verify_poll or is_logical_target):
+        try:
+            state_before = xshot_text("STATE")
+        except Exception:
+            state_before = None
+
+    if is_logical_target:
+        addr, pkt_before = resolve_dynamic_target_addr(raw_target, state_reply=state_before, fallback_addr=fallback_addr)
+    else:
+        addr = resolve_target_addr(fallback_addr or raw_target or "game")
+        slot_idx_tmp = addr_to_slot_index(addr)
+        pkt_before = parse_slot_pkt_from_state(state_before, slot_idx_tmp) if (state_before and slot_idx_tmp is not None) else None
+    slot_idx = addr_to_slot_index(addr)
+
+    if not verify_poll:
+        pkt_before = None
+
+    seq_res = None
+    if steps:
+        seq_res = run_seq(
+            {"addr": addr, "steps": steps, "auto_neutral": bool(req.get("auto_neutral", True))},
+            prefer_v5=use_press_sync,
+        )
+
+    settle_info = None
+    if settle and settle_max_ms > 0:
+        try:
+            settle_info = lan_wait_settled(
+                max_ms=settle_max_ms,
+                poll_ms=settle_poll_ms,
+                black_luma=black_luma,
+                still_pct=still_pct,
+                stable_polls=stable_polls,
+                reset_first=True,
+            )
+        except Exception as e:
+            settle_info = {"settled": False, "error": str(e)}
+
+    pkt_delta = None
+    if seq_res and seq_res.get("used_press_sync") and "dpkt_sum" in seq_res:
+        pkt_delta = seq_res["dpkt_sum"]
+    elif verify_poll and steps and slot_idx is not None and pkt_before is not None:
+        try:
+            pkt_after = parse_slot_pkt_from_state(xshot_text("STATE"), slot_idx)
+            if pkt_after is not None:
+                pkt_delta = pkt_after - pkt_before
+        except Exception:
+            pkt_delta = None
+
+    shot_payload = None
+    shot_hdrs = {}
+    if want_shot:
+        shot_payload, shot_hdrs = xshot_fetch(shot_cmd)
+
+    meta = {
+        "ok": True,
+        "addr": addr,
+        "steps": len(steps),
+        "steps_ms": seq_res["elapsed_ms"] if seq_res else 0.0,
+        "used_press_sync": bool(seq_res and seq_res.get("used_press_sync")),
+        "pkt_delta": pkt_delta,
+        "settle": settle_info,
+        "lan_total_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        "shot_bytes": len(shot_payload) if shot_payload is not None else 0,
+    }
+    return shot_payload, shot_hdrs, meta
+
+
+def handle_pilot(req):
+    """
+    LAN closed-loop pilot (~10-20 Hz, 0 Cloudflare RTT during motion):
+      - mode="hold_until": hold button/stick until wall/still, room_change/fade, any_change, or max_ms.
+      - mode="tap_until": repeat taps until no_change (end of menu) or big_change (new screen) or max_taps.
+      - mode="wait_settled": wait for fade/loading/animation to settle.
+    """
+    t0 = time.monotonic()
+    mode = str(req.get("mode", "hold_until")).strip().lower()
+    raw_target = req.get("target")
+    fallback_addr = req.get("addr")
+    is_logical_target = str(raw_target or "").strip().lower() in ("game", "p1", "aurora", "dash", "dashboard")
+
+    state_before = None
+    if mode != "wait_settled":
+        try:
+            state_before = xshot_text("STATE")
+        except Exception:
+            state_before = None
+
+    if is_logical_target:
+        addr, pkt_before = resolve_dynamic_target_addr(raw_target, state_reply=state_before, fallback_addr=fallback_addr)
+    else:
+        addr = resolve_target_addr(fallback_addr or raw_target or "game")
+        slot_idx_tmp = addr_to_slot_index(addr)
+        pkt_before = parse_slot_pkt_from_state(state_before, slot_idx_tmp) if (state_before and slot_idx_tmp is not None) else None
+    slot_idx = addr_to_slot_index(addr)
+    if not ALLOW_ANY_SETMEM and int(addr, 16) not in WI_SLOT_ADDRS:
+        raise ForbiddenError(f"addr {addr} restricted to WirelessInput360 slots")
+
+    shot_cmd = req.get("shot_cmd", "SHOT full rgb565 1 rle 1")
+    want_shot = bool(shot_cmd) and str(shot_cmd).strip().lower() != "none"
+    if want_shot:
+        shot_cmd = str(shot_cmd).strip()
+        if not shot_cmd.startswith("SHOT ") or "\r" in shot_cmd or "\n" in shot_cmd:
+            raise ValueError(f"invalid shot_cmd: {shot_cmd!r}")
+
+    black_luma = max(0, min(60, int(req.get("black_luma", 12))))
+    settle = bool(req.get("settle", True))
+    settle_max_ms = max(0, min(5000, int(req.get("settle_max_ms", 1200))))
+
+    trace = []
+    stop_reason = "timeout"
+    taps_done = 0
+    polls = 0
+
+    if mode == "wait_settled":
+        max_ms = max(100, min(15000, int(req.get("max_ms", 4000))))
+        poll_ms = max(40, min(1000, int(req.get("poll_ms", 150))))
+        still_pct = float(req.get("still_pct", 1.5))
+        stable_polls = max(1, min(6, int(req.get("stable_polls", 2))))
+        sres = lan_wait_settled(
+            max_ms=max_ms, poll_ms=poll_ms, black_luma=black_luma,
+            still_pct=still_pct, stable_polls=stable_polls, reset_first=True,
+        )
+        stop_reason = "settled" if sres["settled"] else "timeout"
+        polls = sres["polls"]
+
+    elif mode == "hold_until":
+        hx = encode_report11(req)
+        max_ms = max(100, min(10000, int(req.get("max_ms", 2500))))
+        min_ms = max(0, min(max_ms, int(req.get("min_ms", 220))))
+        poll_ms = max(40, min(500, int(req.get("poll_ms", 100))))
+        stop_on = {str(x).strip().lower() for x in (req.get("stop_on") or ["wall", "room_change"])}
+        wall_pct = float(req.get("wall_pct", 1.2))
+        wall_polls_req = max(1, min(8, int(req.get("wall_polls", 2))))
+        room_pct = float(req.get("room_pct", 45.0))
+        change_pct = float(req.get("change_pct", 3.0))
+
+        # Baseline probe before starting motion
+        p0 = lan_screen_probe(reset=True)
+        p = p0
+        base_hash = p0["hash"]
+        trace.append({"t_ms": 0, "pct": 0.0, "luma": p0["luma"]})
+
+        wall_streak = 0
+        hold_t0 = time.monotonic()
+        lan_set_input(addr, hx)
+        try:
+            while True:
+                time.sleep(poll_ms / 1000.0)
+                elapsed_ms = int((time.monotonic() - hold_t0) * 1000.0)
+                p = lan_screen_probe(reset=False)
+                polls += 1
+                if len(trace) < 32:
+                    trace.append({"t_ms": elapsed_ms, "pct": p["pct"], "luma": p["luma"]})
+
+                # Room/screen transition detection (black fade or massive diff)
+                if ("room_change" in stop_on or "big_change" in stop_on):
+                    if p["luma"] < black_luma or p["pct"] >= room_pct:
+                        stop_reason = "room_change"
+                        break
+
+                if "any_change" in stop_on and p["pct"] >= change_pct:
+                    stop_reason = "any_change"
+                    break
+
+                if ("wall" in stop_on or "still" in stop_on) and elapsed_ms >= min_ms:
+                    if p["pct"] <= wall_pct:
+                        wall_streak += 1
+                        if wall_streak >= wall_polls_req:
+                            stop_reason = "wall" if "wall" in stop_on else "still"
+                            break
+                    else:
+                        wall_streak = 0
+
+                if elapsed_ms >= max_ms:
+                    stop_reason = "timeout"
+                    break
+        finally:
+            lan_set_input(addr, NEUTRAL_11)
+
+        # Wait briefly if we stopped on a room transition/black fade so the final screenshot is crisp
+        if settle and settle_max_ms > 0 and stop_reason == "room_change":
+            lan_wait_settled(
+                max_ms=settle_max_ms, poll_ms=120, black_luma=black_luma,
+                still_pct=2.5, stable_polls=1, reset_first=True,
+            )
+        elif settle and req.get("post_wait_ms", 100) > 0:
+            time.sleep(min(1000, int(req.get("post_wait_ms", 100))) / 1000.0)
+
+        # Check if overall screen hash stayed identical or never exceeded wall_pct (particle noise)
+        if stop_reason == "wall" and trace and len(trace) >= 2:
+            max_step_pct = max(t["pct"] for t in trace[1:])
+            if p["hash"] == base_hash or max_step_pct <= wall_pct:
+                stop_reason = "wall_no_move"
+
+    elif mode == "tap_until":
+        hx = encode_report11(req)
+        is_dash = (int(addr, 16) == SLOT0_ADDR)
+        max_taps = max(1, min(30, int(req.get("max_taps", 8))))
+        hold_ms = max(40, min(2000, int(req.get("hold_ms", 110 if is_dash else 300))))
+        wait_ms = max(40, min(2000, int(req.get("wait_ms", 130 if is_dash else 300))))
+        stop_on = {str(x).strip().lower() for x in (req.get("stop_on") or ["no_change", "big_change"])}
+        no_change_pct = float(req.get("no_change_pct", 0.6))
+        big_change_pct = float(req.get("big_change_pct", 40.0))
+
+        p0 = lan_screen_probe(reset=True)
+        trace.append({"tap": 0, "pct": 0.0, "luma": p0["luma"]})
+        stop_reason = "max_taps"
+        for tap_i in range(1, max_taps + 1):
+            run_seq(
+                {"addr": addr, "steps": [{"hex": hx, "hold_ms": hold_ms, "wait_ms": wait_ms}], "auto_neutral": True},
+                prefer_v5=True,
+            )
+            taps_done = tap_i
+            p = lan_screen_probe(reset=False)
+            polls += 1
+            trace.append({"tap": tap_i, "pct": p["pct"], "luma": p["luma"]})
+            if ("big_change" in stop_on or "room_change" in stop_on) and (p["luma"] < black_luma or p["pct"] >= big_change_pct):
+                stop_reason = "big_change"
+                break
+            if "no_change" in stop_on and p["pct"] <= no_change_pct:
+                stop_reason = "no_change"
+                break
+
+        if settle and settle_max_ms > 0 and stop_reason == "big_change":
+            lan_wait_settled(
+                max_ms=settle_max_ms, poll_ms=120, black_luma=black_luma,
+                still_pct=2.5, stable_polls=1, reset_first=True,
+            )
+    else:
+        raise ValueError(f"unknown pilot mode {mode!r} (expected hold_until, tap_until, or wait_settled)")
+
+    pkt_delta = None
+    if slot_idx is not None and pkt_before is not None:
+        try:
+            pkt_after = parse_slot_pkt_from_state(xshot_text("STATE"), slot_idx)
+            if pkt_after is not None:
+                pkt_delta = pkt_after - pkt_before
+        except Exception:
+            pkt_delta = None
+
+    shot_payload = None
+    shot_hdrs = {}
+    if want_shot:
+        shot_payload, shot_hdrs = xshot_fetch(shot_cmd)
+
+    meta = {
+        "ok": True,
+        "mode": mode,
+        "addr": addr,
+        "stop_reason": stop_reason,
+        "polls": polls,
+        "taps_done": taps_done,
+        "pkt_delta": pkt_delta,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        "probe_method": "tilehash" if XSHOT.is_v5() else "gray4_probe",
+        "trace": trace[-12:],
+        "shot_bytes": len(shot_payload) if shot_payload is not None else 0,
+    }
+    return shot_payload, shot_hdrs, meta
+
+
+def ws_send_text(msg):
+    payload = msg.encode("ascii")
+    if len(payload) >= 126:
+        raise ValueError("payload too long")
+    frame = bytes([0x81, len(payload)]) + payload
+    with PAD_LOCK:
+        sock = PAD["sock"]
+        if not sock:
+            raise ConnectionError("WirelessInput360 no conectado")
+        wait = 0.035 - (time.monotonic() - PAD["last_send"])
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            sock.sendall(frame)
+            PAD["last_send"] = time.monotonic()
+            if msg.startswith("1") and len(msg) >= 2 and msg[1].isdigit():
+                PAD["active_slots"].discard(int(msg[1]))
+            elif msg.startswith("0") and len(msg) >= 2 and msg[1].isdigit():
+                PAD["active_slots"].add(int(msg[1]))
+        except OSError as e:
+            PAD["sock"] = None
+            PAD["connected"] = False
+            raise ConnectionError(f"pad send failed: {e}")
+
+
+def ws_server_loop():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", PAD_PORT))
+    srv.listen(2)
+    while True:
+        try:
+            conn, addr = srv.accept()
+        except OSError:
+            time.sleep(1)
+            continue
+        if not ALLOW_ANY_PAD_IP and addr[0] != XBOX_HOST:
+            print(f"[PAD] Rechazado IP desconocida: {addr[0]}", flush=True)
+            conn.close()
+            continue
+        try:
+            conn.settimeout(10)
+            req = conn.recv(2048).decode("latin1", errors="replace")
+            key = ""
+            for ln in req.splitlines():
+                if ln.lower().startswith("sec-websocket-key:"):
+                    key = ln.split(":", 1)[1].strip()
+                    break
+            if not key:
+                conn.close()
+                continue
+            accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            conn.sendall(resp.encode("ascii"))
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(None)
+            with PAD_LOCK:
+                if PAD["sock"]:
+                    try:
+                        PAD["sock"].close()
+                    except OSError:
+                        pass
+                PAD["sock"] = conn
+                PAD["peer"] = addr[0]
+                PAD["connected"] = True
+                PAD["active_slots"].clear()
+            print(f"[PAD] Xbox conectada desde {addr[0]}!", flush=True)
+            while True:
+                hdr = conn.recv(2)
+                if len(hdr) < 2:
+                    break
+                opcode = hdr[0] & 0x0F
+                masked = (hdr[1] & 0x80) != 0
+                plen = hdr[1] & 0x7F
+                if opcode == 8:
+                    break
+                if plen == 126:
+                    plen = struct.unpack("!H", conn.recv(2))[0]
+                elif plen == 127:
+                    break
+                mask = conn.recv(4) if masked else b""
+                data = bytearray()
+                while len(data) < plen:
+                    ch = conn.recv(plen - len(data))
+                    if not ch:
+                        break
+                    data.extend(ch)
+                if len(data) < plen:
+                    break
+                if masked:
+                    for i in range(plen):
+                        data[i] ^= mask[i % 4]
+                if opcode == 1:
+                    txt = data.decode("latin1", errors="replace")
+                    if txt.startswith("V:"):
+                        parts = txt.split(":")
+                        if len(parts) == 4:
+                            with PAD_LOCK:
+                                PAD["rumble"][parts[1]] = {"left": int(parts[2]), "right": int(parts[3]), "ts": time.time()}
+        except Exception:
+            pass
+        finally:
+            with PAD_LOCK:
+                if PAD["sock"] is conn:
+                    PAD["sock"] = None
+                    PAD["connected"] = False
+                    PAD["active_slots"].clear()
+            try:
+                conn.close()
+            except OSError:
+                pass
+            print("[PAD] Xbox desconectada.", flush=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def send_json(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_bytes(self, code, payload, extra_headers=None):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, str(v))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def auth_ok(self):
+        hdr = self.headers.get("Authorization", "")
+        if not hdr.startswith("Bearer "):
+            return False
+        h = hashlib.sha256(hdr[7:].encode()).hexdigest()
+        with STATE_LOCK:
+            ph = STATE["paired_hash"]
+        return bool(ph) and hmac.compare_digest(h, ph)
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        path = u.path
+        if path == "/health":
+            with STATE_LOCK:
+                return self.send_json(200, {
+                    "ok": True,
+                    "version": VERSION,
+                    "paired": STATE["paired_hash"] is not None,
+                    "features": [
+                        "shot_bin", "shot_delta", "seq", "strict_seq", "press", "ls",
+                        "keepalive", "xshot", "xshot_keepalive", "act", "pilot",
+                    ],
+                    "setmem_restricted": not ALLOW_ANY_SETMEM,
+                    "xshot_v5": XSHOT.v5_capable,
+                })
+        if not self.auth_ok():
+            return self.send_json(401, {"error": "unauthorized"})
+        if path == "/ls":
+            qs = parse_qs(u.query)
+            raw_p = (qs.get("path", ["USB0:\\"])[0]).strip().replace("/", "\\")
+            if not raw_p or '"' in raw_p or "\r" in raw_p or "\n" in raw_p:
+                return self.send_json(400, {"error": "invalid path"})
+            if not raw_p.endswith("\\"):
+                raw_p += "\\"
+            try:
+                res = xbdm_cmd(f'dirlist name="{raw_p}"')
+                st_code = 200 if res.get("status", "").startswith("202-") else 502
+                return self.send_json(st_code, {
+                    "ok": st_code == 200,
+                    "path": raw_p,
+                    "status": res.get("status", ""),
+                    "lines": res.get("lines", []),
+                })
+            except Exception as e:
+                return self.send_json(500, {"error": str(e)})
+        if path == "/xshot":
+            qs = parse_qs(u.query)
+            cmd = (qs.get("cmd", ["SHOT nav"])[0]).strip()
+            if not cmd.startswith("SHOT ") or "\r" in cmd or "\n" in cmd:
+                return self.send_json(400, {"error": "invalid xshot cmd"})
+            try:
+                payload, hdrs = xshot_fetch(cmd)
+                return self.send_bytes(200, payload, hdrs)
+            except Exception as e:
+                return self.send_json(502, {"error": str(e)})
+        if path == "/xshot_cmd":
+            qs = parse_qs(u.query)
+            cmd = (qs.get("cmd", ["PING"])[0]).strip()
+            if not cmd or "\r" in cmd or "\n" in cmd or cmd.startswith("SHOT"):
+                return self.send_json(400, {"error": "invalid xshot_cmd"})
+            try:
+                return self.send_json(200, {"ok": True, "reply": xshot_text(cmd)})
+            except Exception as e:
+                return self.send_json(502, {"error": str(e)})
+        if path == "/shot":
+            qs = parse_qs(u.query)
+            fmt = (qs.get("fmt", ["zlib_bgr"])[0]).lower()
+            delta = qs.get("delta", ["1"])[0] not in ("0", "false", "no")
+            lvl = int(qs.get("lvl", ["1"])[0])
+            since_s = qs.get("since", [None])[0]
+            since = int(since_s) if (since_s is not None and since_s.isdigit()) else None
+            try:
+                res = xbdm_screenshot_fast(fmt=fmt, delta=delta, lvl=lvl, since=since)
+                hdrs = {
+                    "X-Shot-Header": res["header"],
+                    "X-Shot-Mode": res["mode"],
+                    "X-Shot-Frame-Id": res["frame_id"],
+                    "X-Shot-Base-Id": res["base_id"],
+                    "X-Shot-Raw-Bytes": res["raw_bytes"],
+                    "X-Shot-Lan-Ms": f"{res['lan_ms']:.1f}",
+                    "X-Shot-Proc-Ms": f"{res['proc_ms']:.1f}",
+                }
+                return self.send_bytes(200, res["payload"], hdrs)
+            except Exception as e:
+                return self.send_json(500, {"error": str(e)})
+        if path == "/info":
+            out = {}
+            for k in ("dbgname", "dmversion", "consoletype", "drivelist", "systeminfo", "xbeinfo running"):
+                try:
+                    out[k] = xbdm_cmd(k)
+                except Exception as e:
+                    out[k] = {"error": str(e)}
+            return self.send_json(200, out)
+        if path == "/pad":
+            with PAD_LOCK:
+                return self.send_json(200, {
+                    "connected": PAD["connected"],
+                    "peer": PAD["peer"],
+                    "port": PAD_PORT,
+                    "lan_ip": detect_lan_ip(),
+                    "active_slots": sorted(PAD["active_slots"]),
+                    "rumble": PAD["rumble"],
+                })
+        return self.send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length > 24 * 1024 * 1024:
+            return self.send_json(413, {"error": "too large"})
+        try:
+            req = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(req, dict):
+                raise ValueError("JSON body must be an object")
+        except Exception as e:
+            return self.send_json(400, {"error": f"invalid json: {e}"})
+        if self.path == "/pair":
+            code = str(req.get("code", "")).strip()
+            th = str(req.get("token_hash", "")).strip().lower()
+            if len(code) != 4 or not code.isdigit() or len(th) != 64:
+                return self.send_json(400, {"error": "invalid pair request"})
+            with STATE_LOCK:
+                if STATE["paired_hash"] is not None:
+                    return self.send_json(403, {"error": "already paired"})
+                if STATE["pending"] and time.time() < STATE["pending"]["exp"]:
+                    return self.send_json(409, {"error": "pending exists"})
+                STATE["pending"] = {"code": code, "hash": th, "exp": time.time() + 180}
+            print(f"\n[EMPAREJAR] Codigo: {code}  -- Escribi 's' y Enter para aprobar:", flush=True)
+            return self.send_json(200, {"pending": True})
+        if not self.auth_ok():
+            return self.send_json(401, {"error": "unauthorized"})
+
+        if self.path == "/act":
+            try:
+                payload, hdrs, meta = handle_act(req)
+                print(
+                    f"[ACT] {meta['steps']} pasos, settle={bool(meta.get('settle'))}, "
+                    f"{meta['lan_total_ms']}ms, shot={meta['shot_bytes']}B",
+                    flush=True,
+                )
+                if payload is None:
+                    return self.send_json(200, meta)
+                hdrs["X-Act-Meta"] = json.dumps(meta, separators=(",", ":"))
+                return self.send_bytes(200, payload, hdrs)
+            except ForbiddenError as e:
+                return self.send_json(403, {"error": str(e)})
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
+            except Exception as e:
+                return self.send_json(502, {"error": str(e)})
+
+        if self.path == "/pilot":
+            try:
+                payload, hdrs, meta = handle_pilot(req)
+                print(
+                    f"[PILOT] {meta['mode']} -> {meta['stop_reason']} "
+                    f"({meta['polls']} polls, {meta['elapsed_ms']}ms, shot={meta['shot_bytes']}B)",
+                    flush=True,
+                )
+                if payload is None:
+                    return self.send_json(200, meta)
+                hdrs["X-Pilot-Meta"] = json.dumps(meta, separators=(",", ":"))
+                return self.send_bytes(200, payload, hdrs)
+            except ForbiddenError as e:
+                return self.send_json(403, {"error": str(e)})
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
+            except Exception as e:
+                return self.send_json(502, {"error": str(e)})
+
+        if self.path == "/press":
+            try:
+                addr = resolve_target_addr(req.get("addr", req.get("target", "game")))
+                is_dash = int(addr, 16) == SLOT0_ADDR
+                step = {
+                    "hold_ms": int(req.get("hold_ms", 120 if is_dash else 300)),
+                    "wait_ms": int(req.get("wait_ms", 200 if is_dash else 400)),
+                }
+                for k in ("press", "btn", "buttons", "lx", "ly", "rx", "ry", "lt", "rt", "hex", "neutral", "min_pkts"):
+                    if k in req:
+                        step[k] = req[k]
+                res = run_seq({"addr": addr, "steps": [step], "auto_neutral": True}, prefer_v5=True)
+                return self.send_json(200, res)
+            except ForbiddenError as e:
+                return self.send_json(403, {"error": str(e)})
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
+            except Exception as e:
+                return self.send_json(500, {"error": str(e)})
+
+        if self.path == "/seq":
+            try:
+                res = run_seq(req, prefer_v5=bool(req.get("use_press_sync", False)))
+                print(f"[SEQ] {res['steps']} pasos en {res['elapsed_ms']}ms", flush=True)
+                return self.send_json(200, res)
+            except ForbiddenError as e:
+                return self.send_json(403, {"error": str(e)})
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
+            except Exception as e:
+                return self.send_json(500, {"error": str(e)})
+
+        if self.path == "/pad":
+            try:
+                slot = int(req.get("slot", 0))
+                if "steps" in req:
+                    sent = []
+                    for st in req["steps"][:64]:
+                        s = dict(st)
+                        s.setdefault("slot", slot)
+                        hx = encode_pad(s)
+                        ws_send_text(hx)
+                        sent.append(hx)
+                        ms = max(0, min(10000, int(s.get("ms", 100))))
+                        if ms:
+                            time.sleep(ms / 1000.0)
+                    if req.get("auto_neutral", True):
+                        ws_send_text(encode_pad({"slot": slot, "neutral": True}))
+                    print(f"[PAD] seq ({len(sent)} pasos, slot {slot})", flush=True)
+                    return self.send_json(200, {"ok": True, "sent": sent})
+                hx = encode_pad(req)
+                ws_send_text(hx)
+                print(f"[PAD] {hx}", flush=True)
+                hold_ms = int(req.get("hold_ms", 0))
+                if hold_ms > 0 and not req.get("disconnect") and not req.get("neutral"):
+                    time.sleep(min(hold_ms, 10000) / 1000.0)
+                    ws_send_text(encode_pad({"slot": slot, "neutral": True}))
+                elif req.get("disconnect"):
+                    ws_send_text(hx)
+                return self.send_json(200, {"ok": True, "hex": hx})
+            except ConnectionError as e:
+                return self.send_json(503, {"error": str(e)})
+            except Exception as e:
+                return self.send_json(400, {"error": str(e)})
+
+        if self.path != "/xbdm":
+            return self.send_json(404, {"error": "not found"})
+        cmd = req.get("cmd", "").strip()
+        if not cmd or "\r" in cmd or "\n" in cmd:
+            return self.send_json(400, {"error": "invalid cmd"})
+        try:
+            check_setmem_allowed(cmd)
+        except ForbiddenError as e:
+            return self.send_json(403, {"error": str(e)})
+        print(f"> {cmd}", flush=True)
+        try:
+            data = base64.b64decode(req["data_b64"]) if req.get("data_b64") else b""
+            return self.send_json(200, xbdm_cmd(cmd, raw_mode=req.get("raw_mode"), data=data))
+        except Exception as e:
+            return self.send_json(500, {"error": str(e)})
+
+
+def approval_loop():
+    while True:
+        try:
+            ans = input().strip().lower()
+        except EOFError:
+            return
+        with STATE_LOCK:
+            p = STATE["pending"]
+            if not p or time.time() >= p["exp"]:
+                print("Sin solicitud activa.", flush=True)
+                STATE["pending"] = None
+                continue
+            if ans in ("s", "si", "y", "yes"):
+                STATE["paired_hash"] = p["hash"]
+                STATE["pending"] = None
+                print(f"[OK] Emparejado ({p['code']}). /pair bloqueado.", flush=True)
+                return
+            STATE["pending"] = None
+            print("[X] Solicitud rechazada.", flush=True)
+
+
+if __name__ == "__main__":
+    print(f"Puente HTTP v{VERSION}: 127.0.0.1:{BIND_PORT} -> Xbox {XBOX_HOST}:{XBOX_PORT}", flush=True)
+    print(
+        f"Funciones: /act (1-RTT), /pilot (LAN hold/tap/settle), /seq, /press, /ls, /xshot (keep-alive), "
+        f"setmem_restricted={not ALLOW_ANY_SETMEM}",
+        flush=True,
+    )
+    print(f"Servidor mando WS: {detect_lan_ip()}:{PAD_PORT}", flush=True)
+    print("Esperando emparejamiento...", flush=True)
+    threading.Thread(target=ws_server_loop, daemon=True).start()
+    threading.Thread(target=approval_loop, daemon=True).start()
+    ThreadingHTTPServer(("127.0.0.1", BIND_PORT), Handler).serve_forever()

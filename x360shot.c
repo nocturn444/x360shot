@@ -8,19 +8,18 @@
 #include "rle_tiny.h"
 
 /*
- * x360shot v4: Adaptive-quality Xbox 360 screenshot & codec benchmark plugin.
+ * x360shot v5: Adaptive-quality Xbox 360 screenshot, telemetry & sync-input plugin.
  *
- * New in v4 (100% compatible with Termux bridge v4 — zero Termux edits needed!):
- *   - LZ4 v4 with epoch-tagged hash table (eliminates clearing 8 KiB per 64 KiB strip).
- *   - Element-aware PackBits RLE (rle8/rle16/rle24/rle32) via rle_tiny.h.
- *   - YCbCr 4:2:0 format (FMT_YCBCR420 = 7, 1.5 B/px, BT.601 integer math).
- *   - Dirty-tile delta (64-bit fused hash per 32x32 macro-tile, MAX_TILES=2048).
- *   - Tile dictionary / "QR inverso" (2048-slot direct-mapped 64-bit hash cache;
- *     deduplicates both intra-frame repeated blocks and moving/scrolling sprites!).
- *   - Zero-image STATE command reading display regs & WirelessInput360 RAM in <1 ms.
- *   - Extended SHOT full / SHOT tile commands wrapped cleanly inside X3S1 comp=1 blocks
- *     so bridge v4 streams them verbatim.
- *   - Compiled with -O3 and dcbt prefetch.
+ * New in v5 (100% backwards-compatible with v4d clients & bridges):
+ *   - PRESS <slot> <hex22> <min_pkts> <max_ms> <wait_ms>: writes WirelessInput360
+ *     report directly in RAM, waits until game polls >= min_pkts (or max_ms),
+ *     restores neutral, waits wait_ms, and returns dpkt/hold_ms/flips.
+ *   - SETINPUT <slot> <hex22>: low-latency (<1 ms LAN) direct virtual controller
+ *     write restricted strictly to WirelessInput360 slots 0..3.
+ *   - TILEHASH [reset]: zero-pixel screen probe (~34 ms) returning changed tiles,
+ *     pct_x10, average luma (black/fade detection), 64-bit frame hash, and bbox
+ *     without disturbing SHOT tile's delta/dict cache.
+ *   - Faster accept poll (10 ms vs 30 ms) when reconnecting.
  */
 
 #define LISTEN_PORT          731u
@@ -52,6 +51,8 @@
 
 #define WI_SLOT0_ADDR        0x81C22210u
 #define WI_SLOT1_ADDR        0x81C22224u
+#define WI_SLOT_STRIDE       0x14u
+#define WI_MAX_SLOTS         4u
 
 #define STRIP_RAW_MAX        65536u
 #define MAX_TILES            2048u
@@ -118,15 +119,16 @@ typedef struct {
 	uint32_t fb_flips;
 } shot_prof_t;
 
-/* Static BSS (~200 KiB total — keeps plugin well under 0x91580000 limit). */
+/* Static BSS (~216 KiB total — keeps plugin well under 0x91580000 limit). */
 static uint8_t      g_wsadata[WSADATA_BYTES];
 static uint8_t      g_strip_raw[STRIP_RAW_MAX] __attribute__((aligned(16)));
 static uint8_t      g_strip_comp[STRIP_RAW_MAX] __attribute__((aligned(16)));
 static lz4t_state_t g_lz4_st __attribute__((aligned(16)));
 static uint64_t     g_tile64[512] __attribute__((aligned(128))); /* 4 KiB = one 32x32 BGRA macro-tile */
 static uint16_t     g_tile_lut[1024] __attribute__((aligned(128))); /* 2 KiB LUT */
-static uint64_t     g_prev_hash[MAX_TILES]; /* 16 KiB */
-static uint64_t     g_dict_hash[DICT_SLOTS]; /* 16 KiB */
+static uint64_t     g_prev_hash[MAX_TILES];  /* 16 KiB — SHOT tile delta state */
+static uint64_t     g_dict_hash[DICT_SLOTS]; /* 16 KiB — SHOT tile dictionary */
+static uint64_t     g_probe_hash[MAX_TILES]; /* 16 KiB — TILEHASH probe state (isolated from SHOT) */
 static uint8_t      g_tile_ops[TILE_OPS_MAX];
 static uint8_t      g_tile_raw[4096] __attribute__((aligned(16)));
 static char         g_req_buf[REQ_BUF_MAX];
@@ -142,6 +144,11 @@ static uint32_t g_sess_w = 0;
 static uint32_t g_sess_h = 0;
 static uint32_t g_sess_pitch = 0;
 static uint32_t g_sess_scale = 0;
+
+/* Isolated TILEHASH probe baseline */
+static uint32_t g_probe_w = 0;
+static uint32_t g_probe_h = 0;
+static bool     g_probe_valid = false;
 
 /* ---- Freestanding helpers ---- */
 
@@ -1392,15 +1399,13 @@ static bool handle_state(int32_t sock)
 	sb_str(&sb, " res="); sb_u32(&sb, d1_x); sb_str(&sb, "x"); sb_u32(&sb, d1_y);
 	sb_str(&sb, " fid="); sb_u32(&sb, g_last_frame_id);
 	sb_str(&sb, " dgen="); sb_u32(&sb, g_dict_gen);
-	if (MmIsAddressValid((const void *)(uintptr_t)WI_SLOT0_ADDR)) {
-		const uint8_t *s0 = (const uint8_t *)(uintptr_t)WI_SLOT0_ADDR;
-		sb_str(&sb, " s0=");
-		for (uint32_t i = 0; i < 20u; i++) sb_hex_byte(&sb, s0[i]);
-	}
-	if (MmIsAddressValid((const void *)(uintptr_t)WI_SLOT1_ADDR)) {
-		const uint8_t *s1 = (const uint8_t *)(uintptr_t)WI_SLOT1_ADDR;
-		sb_str(&sb, " s1=");
-		for (uint32_t i = 0; i < 20u; i++) sb_hex_byte(&sb, s1[i]);
+	for (uint32_t slot = 0; slot < WI_MAX_SLOTS; slot++) {
+		uint32_t sa = WI_SLOT0_ADDR + slot * WI_SLOT_STRIDE;
+		if (MmIsAddressValid((const void *)(uintptr_t)sa)) {
+			const uint8_t *sp = (const uint8_t *)(uintptr_t)sa;
+			sb_str(&sb, " s"); sb_u32(&sb, slot); sb_str(&sb, "=");
+			for (uint32_t i = 0; i < 20u; i++) sb_hex_byte(&sb, sp[i]);
+		}
 	}
 	uint32_t dt_us = (read_tb_low() - t0) / TICKS_PER_US;
 	sb_str(&sb, " state_us="); sb_u32(&sb, dt_us);
@@ -1467,13 +1472,276 @@ static bool handle_bench(int32_t sock)
 	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
 }
 
+static void sb_hex64(strbuf_t *sb, uint64_t v)
+{
+	static const char hex[] = "0123456789abcdef";
+	for (int s = 60; s >= 0 && sb->len + 1u < sb->cap; s -= 4)
+		sb->buf[sb->len++] = hex[(v >> s) & 0xFu];
+	if (sb->cap) sb->buf[sb->len] = '\0';
+}
+
+static int hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9') return (int)(c - '0');
+	if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+	if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+	return -1;
+}
+
+static bool parse_hex11(const char *s, uint8_t out[11])
+{
+	if (!s || my_strlen(s) != 22u) return false;
+	for (uint32_t i = 0; i < 11u; i++) {
+		int hi = hex_nibble(s[i * 2u]);
+		int lo = hex_nibble(s[i * 2u + 1u]);
+		if (hi < 0 || lo < 0) return false;
+		out[i] = (uint8_t)((hi << 4) | lo);
+	}
+	return true;
+}
+
+static uint32_t read_slot_pkt(uint32_t slot_addr)
+{
+	const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)(slot_addr + 12u);
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint8_t read_slot_user_index(uint32_t slot_addr)
+{
+	return *(const volatile uint8_t *)(uintptr_t)(slot_addr + 11u);
+}
+
+static uint32_t read_slot_status(uint32_t slot_addr)
+{
+	const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)(slot_addr + 16u);
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void write_slot_report(uint32_t slot_addr, const uint8_t rep[11])
+{
+	volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)slot_addr;
+	for (uint32_t i = 0; i < 11u; i++)
+		dst[i] = rep[i];
+	__asm__ volatile("sync" ::: "memory");
+}
+
+static bool handle_setinput(int32_t sock, uint32_t slot, const char *hex22)
+{
+	uint8_t rep[11];
+	if (slot >= WI_MAX_SLOTS || !parse_hex11(hex22, rep)) {
+		static const char e[] = "ERR BAD_ARG\n";
+		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
+	}
+	uint32_t addr = WI_SLOT0_ADDR + slot * WI_SLOT_STRIDE;
+	if (!range_valid(addr, 20u)) {
+		static const char e[] = "ERR NO_SLOT\n";
+		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
+	}
+	if (read_slot_status(addr) != 1u || read_slot_user_index(addr) >= 4u) {
+		static const char e[] = "ERR SLOT_INACTIVE\n";
+		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
+	}
+	write_slot_report(addr, rep);
+	uint32_t pkt = read_slot_pkt(addr);
+	strbuf_t sb;
+	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
+	sb_str(&sb, "OK v=5 slot="); sb_u32(&sb, slot);
+	sb_str(&sb, " pkt="); sb_u32(&sb, pkt);
+	sb_str(&sb, "\n");
+	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
+}
+
+/*
+ * PRESS <slot:0..3> <hex22> <min_pkts> <max_ms> <wait_ms>
+ * Writes report directly into WirelessInput360 RAM, holds until packetNumber
+ * advances by min_pkts (or max_ms elapses), restores neutral, waits wait_ms.
+ */
+static bool handle_press(int32_t sock, uint32_t slot, const char *hex22,
+                         uint32_t min_pkts, uint32_t max_ms, uint32_t wait_ms)
+{
+	static const uint8_t k_neutral[11] = {
+		0x00u, 0x80u, 0x7Fu, 0x80u, 0x7Fu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+	};
+	uint8_t rep[11];
+	if (slot >= WI_MAX_SLOTS || !parse_hex11(hex22, rep)) {
+		static const char e[] = "ERR BAD_ARG\n";
+		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
+	}
+	if (min_pkts > 60u) min_pkts = 60u;
+	if (max_ms > 5000u) max_ms = 5000u;
+	if (wait_ms > 5000u) wait_ms = 5000u;
+
+	uint32_t addr = WI_SLOT0_ADDR + slot * WI_SLOT_STRIDE;
+	if (!range_valid(addr, 20u)) {
+		static const char e[] = "ERR NO_SLOT\n";
+		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
+	}
+	if (read_slot_status(addr) != 1u || read_slot_user_index(addr) >= 4u) {
+		static const char e[] = "ERR SLOT_INACTIVE\n";
+		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
+	}
+
+	uint32_t pkt0 = read_slot_pkt(addr);
+	uint32_t last_d1 = GPU_MMIO_BASE[REG_D1GRPH_ADDR];
+	uint32_t flips = 0u;
+	uint32_t t0 = read_tb_low();
+
+	write_slot_report(addr, rep);
+
+	uint32_t hold_us = 0u;
+	uint32_t dpkt = 0u;
+	for (;;) {
+		uint32_t cur_d1 = GPU_MMIO_BASE[REG_D1GRPH_ADDR];
+		if (cur_d1 != last_d1) { flips++; last_d1 = cur_d1; }
+		hold_us = (read_tb_low() - t0) / TICKS_PER_US;
+		dpkt = read_slot_pkt(addr) - pkt0;
+		if (min_pkts > 0u && dpkt >= min_pkts) break;
+		if (hold_us >= max_ms * 1000u) break;
+		sleep_ms(5u);
+	}
+
+	write_slot_report(addr, k_neutral);
+
+	if (wait_ms > 0u) {
+		uint32_t tw0 = read_tb_low();
+		uint32_t wait_target_us = wait_ms * 1000u;
+		while (((read_tb_low() - tw0) / TICKS_PER_US) < wait_target_us) {
+			uint32_t cur_d1 = GPU_MMIO_BASE[REG_D1GRPH_ADDR];
+			if (cur_d1 != last_d1) { flips++; last_d1 = cur_d1; }
+			sleep_ms(5u);
+		}
+	}
+	uint32_t dpkt_total = read_slot_pkt(addr) - pkt0;
+
+	strbuf_t sb;
+	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
+	sb_str(&sb, "OK v=5 slot="); sb_u32(&sb, slot);
+	sb_str(&sb, " dpkt="); sb_u32(&sb, dpkt_total);
+	sb_str(&sb, " hold_dpkt="); sb_u32(&sb, dpkt);
+	sb_str(&sb, " hold_ms="); sb_u32(&sb, hold_us / 1000u);
+	sb_str(&sb, " flips="); sb_u32(&sb, flips);
+	sb_str(&sb, "\n");
+	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
+}
+
+/*
+ * TILEHASH [reset]
+ * Zero-pixel frontbuffer diff + luma probe (~34 ms on Trinity).
+ * Uses g_probe_hash (isolated from SHOT tile's g_prev_hash/g_dict_hash).
+ */
+static bool handle_tilehash(int32_t sock, bool force_reset)
+{
+	uint32_t t0 = read_tb_low();
+	fb_probe_t fb;
+	probe_frontbuffer(&fb);
+	if (!fb.ok) {
+		static const char e[] = "ERR NO_FB\n";
+		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
+	}
+	uint32_t out_w = fb.width;
+	uint32_t out_h = fb.height;
+	uint32_t tiles_x = (out_w + 31u) >> 5;
+	uint32_t tiles_y = (out_h + 31u) >> 5;
+	uint32_t num_tiles = tiles_x * tiles_y;
+	if (num_tiles == 0u || num_tiles > MAX_TILES) {
+		static const char e[] = "ERR BAD_TILES\n";
+		return send_all(sock, (const uint8_t *)e, sizeof(e) - 1u);
+	}
+
+	bool first = force_reset || !g_probe_valid || (g_probe_w != out_w) || (g_probe_h != out_h);
+	const uint8_t *fb_ptr = (const uint8_t *)(uintptr_t)fb.va;
+	const uint32_t *tile32 = (const uint32_t *)g_tile64;
+
+	uint32_t changed = 0u;
+	uint32_t min_mx = tiles_x, min_my = tiles_y, max_mx = 0u, max_my = 0u;
+	uint32_t luma_sum = 0u;
+	uint64_t frame_hash = 0x9E3779B97F4A7C15ULL;
+	uint32_t last_d1 = fb.d1_addr, flips = 0u;
+	uint32_t ti = 0u;
+
+	for (uint32_t my = 0u; my < tiles_y; my++) {
+		uint32_t y0 = my << 5;
+		uint32_t th = out_h - y0;
+		if (th > 32u) th = 32u;
+		for (uint32_t mx = 0u; mx < tiles_x; mx++, ti++) {
+			uint64_t h = copy_tile_4k_hash(fb_ptr, mx, my, fb.macros_per_row, th);
+			uint32_t cur_d1 = GPU_MMIO_BASE[REG_D1GRPH_ADDR];
+			if (cur_d1 != last_d1) { flips++; last_d1 = cur_d1; }
+
+			/* Sample 4 pixels from L1-cached g_tile64 clamped to valid tile height th */
+			uint32_t r0 = 0u;
+			uint32_t r1 = th >> 2;
+			uint32_t r2 = th >> 1;
+			uint32_t r3 = (th * 3u) >> 2;
+			if (r1 >= th) r1 = th - 1u;
+			if (r2 >= th) r2 = th - 1u;
+			if (r3 >= th) r3 = th - 1u;
+			uint32_t p0 = tile32[r0 << 5];
+			uint32_t p1 = tile32[r1 << 5];
+			uint32_t p2 = tile32[r2 << 5];
+			uint32_t p3 = tile32[r3 << 5];
+			luma_sum += (((p0 >> 8) & 0xFFu) * 77u + ((p0 >> 16) & 0xFFu) * 150u + (p0 >> 24) * 29u) >> 8;
+			luma_sum += (((p1 >> 8) & 0xFFu) * 77u + ((p1 >> 16) & 0xFFu) * 150u + (p1 >> 24) * 29u) >> 8;
+			luma_sum += (((p2 >> 8) & 0xFFu) * 77u + ((p2 >> 16) & 0xFFu) * 150u + (p2 >> 24) * 29u) >> 8;
+			luma_sum += (((p3 >> 8) & 0xFFu) * 77u + ((p3 >> 16) & 0xFFu) * 150u + (p3 >> 24) * 29u) >> 8;
+
+			frame_hash = ((frame_hash << 7) | (frame_hash >> 57)) ^ h;
+			frame_hash *= 0x100000001B3ULL;
+
+			if (!first && h != g_probe_hash[ti]) {
+				changed++;
+				if (mx < min_mx) min_mx = mx;
+				if (my < min_my) min_my = my;
+				if (mx > max_mx) max_mx = mx;
+				if (my > max_my) max_my = my;
+			}
+			g_probe_hash[ti] = h;
+		}
+	}
+	g_probe_w = out_w;
+	g_probe_h = out_h;
+	g_probe_valid = true;
+
+	uint32_t elapsed_us = (read_tb_low() - t0) / TICKS_PER_US;
+	uint32_t pct_x10 = (changed * 1000u) / num_tiles;
+	uint32_t avg_luma = luma_sum / (num_tiles * 4u);
+
+	strbuf_t sb;
+	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
+	sb_str(&sb, "OK v=5 first="); sb_u32(&sb, first ? 1u : 0u);
+	sb_str(&sb, " changed="); sb_u32(&sb, changed);
+	sb_str(&sb, " total="); sb_u32(&sb, num_tiles);
+	sb_str(&sb, " pct_x10="); sb_u32(&sb, pct_x10);
+	sb_str(&sb, " luma="); sb_u32(&sb, avg_luma);
+	sb_str(&sb, " hash="); sb_hex64(&sb, frame_hash);
+	sb_str(&sb, " bbox=");
+	if (changed > 0u) {
+		uint32_t bx0 = min_mx << 5;
+		uint32_t by0 = min_my << 5;
+		uint32_t bx1 = (max_mx + 1u) << 5;
+		uint32_t by1 = (max_my + 1u) << 5;
+		if (bx1 > out_w) bx1 = out_w;
+		if (by1 > out_h) by1 = out_h;
+		sb_u32(&sb, bx0); sb_str(&sb, ",");
+		sb_u32(&sb, by0); sb_str(&sb, ",");
+		sb_u32(&sb, bx1); sb_str(&sb, ",");
+		sb_u32(&sb, by1);
+	} else {
+		sb_str(&sb, "none");
+	}
+	sb_str(&sb, " us="); sb_u32(&sb, elapsed_us);
+	sb_str(&sb, " flips="); sb_u32(&sb, flips);
+	sb_str(&sb, "\n");
+	return send_all(sock, (const uint8_t *)sb.buf, sb.len);
+}
+
 static bool handle_info(int32_t sock)
 {
 	fb_probe_t fb;
 	probe_frontbuffer(&fb);
 	strbuf_t sb;
 	sb_init(&sb, g_text_buf, RESP_TEXT_MAX);
-	sb_str(&sb, "OK v=4d d1_en="); sb_hex32(&sb, fb.d1_en);
+	sb_str(&sb, "OK v=5 d1_en="); sb_hex32(&sb, fb.d1_en);
 	sb_str(&sb, " d1_addr="); sb_hex32(&sb, fb.d1_addr);
 	sb_str(&sb, " d1_pitch="); sb_u32(&sb, fb.d1_pitch);
 	sb_str(&sb, " d1_xend="); sb_u32(&sb, fb.d1_xend);
@@ -1504,7 +1772,7 @@ static bool handle_client(int32_t sock, bool *want_unload)
 		uint32_t nt = tokenize(g_req_buf, toks, 12u);
 		if (nt == 0) continue;
 		if (my_streq(toks[0], "PING")) {
-			static const char msg[] = "OK x360shot v4d\n";
+			static const char msg[] = "OK x360shot v5\n";
 			if (!send_all(sock, (const uint8_t *)msg, sizeof(msg) - 1u)) break;
 		} else if (my_streq(toks[0], "INFO")) {
 			if (!handle_info(sock)) break;
@@ -1512,6 +1780,28 @@ static bool handle_client(int32_t sock, bool *want_unload)
 			if (!handle_prof(sock)) break;
 		} else if (my_streq(toks[0], "STATE")) {
 			if (!handle_state(sock)) break;
+		} else if (my_streq(toks[0], "TILEHASH")) {
+			bool reset = (nt >= 2u && my_streq(toks[1], "reset"));
+			if (!handle_tilehash(sock, reset)) break;
+		} else if (my_streq(toks[0], "SETINPUT")) {
+			uint32_t slot = 0u;
+			if (nt < 3u || !parse_u32(toks[1], &slot)) {
+				static const char e[] = "ERR BAD_ARG\n";
+				if (!send_all(sock, (const uint8_t *)e, sizeof(e) - 1u)) break;
+				continue;
+			}
+			if (!handle_setinput(sock, slot, toks[2])) break;
+		} else if (my_streq(toks[0], "PRESS")) {
+			uint32_t slot = 0u, min_pkts = 0u, max_ms = 300u, wait_ms = 200u;
+			if (nt < 3u || !parse_u32(toks[1], &slot) ||
+			    (nt >= 4u && !parse_u32(toks[3], &min_pkts)) ||
+			    (nt >= 5u && !parse_u32(toks[4], &max_ms)) ||
+			    (nt >= 6u && !parse_u32(toks[5], &wait_ms))) {
+				static const char e[] = "ERR BAD_ARG\n";
+				if (!send_all(sock, (const uint8_t *)e, sizeof(e) - 1u)) break;
+				continue;
+			}
+			if (!handle_press(sock, slot, toks[2], min_pkts, max_ms, wait_ms)) break;
 		} else if (my_streq(toks[0], "FPS")) {
 			uint32_t ms = 2000u;
 			if (nt >= 2u && !parse_u32(toks[1], &ms)) ms = 2000u;
@@ -1521,8 +1811,10 @@ static bool handle_client(int32_t sock, bool *want_unload)
 		} else if (my_streq(toks[0], "RESET")) {
 			g_dict_gen++; if (g_dict_gen == 0u) g_dict_gen = 1u;
 			g_last_frame_id = 0u;
+			g_probe_valid = false;
 			my_memset(g_prev_hash, 0, sizeof(g_prev_hash));
 			my_memset(g_dict_hash, 0, sizeof(g_dict_hash));
+			my_memset(g_probe_hash, 0, sizeof(g_probe_hash));
 			static const char msg[] = "OK RESET\n";
 			if (!send_all(sock, (const uint8_t *)msg, sizeof(msg) - 1u)) break;
 		} else if (my_streq(toks[0], "UNLOAD")) {
@@ -1619,11 +1911,11 @@ void plugin_main(HANDLE module)
 	xsdk_plugin_log_open(LOG_PATH);
 	init_tile_lut();
 	my_memset(&g_lz4_st, 0, sizeof(g_lz4_st));
-	xsdk_plugin_log("x360shot v4: starting (LUT+LZ4v4+RLE+YUV420+DIRTY+DICT, port %u)", (unsigned)LISTEN_PORT);
+	xsdk_plugin_log("x360shot v5: starting (LUT+LZ4v4+RLE+YUV420+DIRTY+DICT+PRESS+TILEHASH, port %u)", (unsigned)LISTEN_PORT);
 
 	for (;;) {
 		if (file_exists(UNLOAD_SENTINEL_PATH)) {
-			xsdk_plugin_log("x360shot v4: unload sentinel seen before net init");
+			xsdk_plugin_log("x360shot v5: unload sentinel seen before net init");
 			return;
 		}
 		int32_t werr = NetDll_WSAStartup(XNCALLER_SYSAPP, WINSOCK_VER, g_wsadata);
@@ -1653,7 +1945,7 @@ void plugin_main(HANDLE module)
 	}
 	uint32_t nb = 1u;
 	(void)NetDll_ioctlsocket(XNCALLER_SYSAPP, srv, FIONBIO_CMD, &nb);
-	xsdk_plugin_log("x360shot v4: listening on 0.0.0.0:%u", (unsigned)LISTEN_PORT);
+	xsdk_plugin_log("x360shot v5: listening on 0.0.0.0:%u", (unsigned)LISTEN_PORT);
 
 	bool want_unload = false;
 	uint32_t idle_ticks = 0;
@@ -1667,13 +1959,13 @@ void plugin_main(HANDLE module)
 			(void)NetDll_closesocket(XNCALLER_SYSAPP, cli);
 			continue;
 		}
-		sleep_ms(30u);
+		sleep_ms(10u);
 		idle_ticks++;
-		if (idle_ticks >= 20u) {
+		if (idle_ticks >= 60u) {
 			idle_ticks = 0;
 			if (file_exists(UNLOAD_SENTINEL_PATH)) want_unload = true;
 		}
 	}
 	(void)NetDll_closesocket(XNCALLER_SYSAPP, srv);
-	xsdk_plugin_log("x360shot v4: unloading cleanly");
+	xsdk_plugin_log("x360shot v5: unloading cleanly");
 }

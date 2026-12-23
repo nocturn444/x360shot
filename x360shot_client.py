@@ -93,7 +93,7 @@ def _decompress_block(tag_char: str, raw_len: int, blk: bytes, tmp_buf) -> tuple
     return tmp_buf.raw[:got], tmp_buf
 
 
-def decode_x3s_stream(data: bytes, out_path: str, png_compress: int = 1, cache: TileSessionCache = None, skip_if_unchanged: bool = False):
+def decode_x3s_stream(data: bytes, out_path: str = None, png_compress: int = 1, cache: TileSessionCache = None, skip_if_unchanged: bool = False, return_image: bool = False):
     if len(data) < 28 or data[:4] != MAGIC:
         raise ValueError(f"Bad X3S1 header (len={len(data)}, magic={data[:4]!r})")
     status, fmt, out_w, out_h, comp, flags, raw_bytes, wire_bytes, hdr_us = struct.unpack(">HHHHHHIII", data[4:28])
@@ -273,11 +273,16 @@ def decode_x3s_stream(data: bytes, out_path: str, png_compress: int = 1, cache: 
             "send_to_ai": False,
             "tokens_est": {"gemini_768": 0, "gemini_grid": 0, "claude_28": 0, "openai_32": 0},
         }
+        if return_image and rgb is not None:
+            meta["image"] = Image.frombuffer("RGB", (out_w, out_h), rgb, "raw", "RGB", 0, 1).copy()
         meta.update(mode_info)
         return meta
 
     img = Image.frombuffer("RGB", (out_w, out_h), rgb, "raw", "RGB", 0, 1)
-    img.save(out_path, format="PNG", compress_level=png_compress)
+    png_bytes = 0
+    if out_path:
+        img.save(out_path, format="PNG", compress_level=png_compress)
+        png_bytes = os.path.getsize(out_path)
     meta = {
         "fmt": FMT_NAMES.get(fmt, str(fmt)),
         "w": out_w,
@@ -287,11 +292,13 @@ def decode_x3s_stream(data: bytes, out_path: str, png_compress: int = 1, cache: 
         "raw_bytes": raw_bytes,
         "wire_bytes": len(data),
         "cap_us": cap_us,
-        "png_bytes": os.path.getsize(out_path),
+        "png_bytes": png_bytes,
         "out_path": out_path,
         "send_to_ai": True,
         "tokens_est": toks,
     }
+    if return_image:
+        meta["image"] = img.copy()
     meta.update(mode_info)
     return meta
 
@@ -317,22 +324,108 @@ def estimate_image_tokens(w: int, h: int) -> dict:
 
 
 class SmartShotClient:
-    """Token-, FPS-, and reuse-aware capture helper wrapping BridgeClient (keep-alive HTTPS -> Termux bridge v4/v5)."""
-    def __init__(self, bridge_cli, auto_min_reuse_pct: float = 10.0, auto_probe_every: int = 8):
+    """Token-, FPS-, and reuse-aware capture helper wrapping BridgeClient (keep-alive HTTPS -> Termux bridge v4/v5/v6)."""
+    def __init__(self, bridge_cli, auto_min_reuse_pct: float = 10.0, auto_probe_every: int = 8, auto_max_probe_every: int = 64):
         self.cli = bridge_cli
         self.cache = TileSessionCache()
         self.auto_min_reuse_pct = auto_min_reuse_pct
         self.auto_probe_every = auto_probe_every
+        self.auto_max_probe_every = max(auto_probe_every, auto_max_probe_every)
         self._auto_mode = "tile"
+        self._probe_interval = auto_probe_every
         self._full_since_probe = 0
+        self.last_hd_img = None
 
     def reset_auto(self):
         """Reset adaptive tile<->full selector (call after launching/switching titles)."""
         self.cache.reset()
         self._auto_mode = "tile"
+        self._probe_interval = self.auto_probe_every
         self._full_since_probe = 0
+        self.last_hd_img = None
 
-    def _xshot(self, cmd: str, out_path: str, use_cache: bool = False, skip_if_unchanged: bool = True):
+    def next_hd_cmd(self, fmt: str = "rgb565", mode: str = "auto", codec: str = "rle", accel: int = 1) -> dict:
+        """Build the next adaptive SHOT command without executing it (for bridge v6 /act & /pilot)."""
+        if mode != "auto":
+            if mode == "tile":
+                return {
+                    "cmd": f"SHOT tile {fmt} {codec} {accel} 1 1 {self.cache.frame_id} {self.cache.dict_gen}",
+                    "use_cache": True,
+                    "chosen": "tile",
+                    "probing": False,
+                    "auto": False,
+                }
+            return {
+                "cmd": f"SHOT full {fmt} 1 {codec} {accel}",
+                "use_cache": False,
+                "chosen": "full",
+                "probing": False,
+                "auto": False,
+            }
+
+        probing = False
+        chosen = self._auto_mode
+        if chosen == "full" and self._full_since_probe >= self._probe_interval:
+            chosen = "tile"
+            probing = True
+
+        if chosen == "tile":
+            cmd = f"SHOT tile {fmt} {codec} {accel} 1 1 {self.cache.frame_id} {self.cache.dict_gen}"
+            return {"cmd": cmd, "use_cache": True, "chosen": "tile", "probing": probing, "auto": True}
+
+        return {
+            "cmd": f"SHOT full {fmt} 1 {codec} {accel}",
+            "use_cache": False,
+            "chosen": "full",
+            "probing": False,
+            "auto": True,
+        }
+
+    def decode_hd_payload(self, body: bytes, plan: dict, out_path: str = None, skip_if_unchanged: bool = True, return_image: bool = False) -> dict:
+        """Decode an X3S1 payload fetched via /xshot, /act, or /pilot and update adaptive selector + RAM cache."""
+        t0 = time.monotonic()
+        use_cache = bool(plan.get("use_cache"))
+        meta = decode_x3s_stream(
+            body, out_path,
+            cache=(self.cache if use_cache else None),
+            skip_if_unchanged=(skip_if_unchanged if use_cache else False),
+            return_image=True,
+        )
+        meta["dec_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+        img = meta.get("image")
+        if img is not None:
+            self.last_hd_img = img
+        elif self.last_hd_img is not None and return_image:
+            meta["image"] = self.last_hd_img
+        if not return_image:
+            meta.pop("image", None)
+
+        if plan.get("auto"):
+            if plan["chosen"] == "tile":
+                total_tiles = meta.get("skip", 0) + meta.get("ref", 0) + meta.get("new", 0)
+                reused = meta.get("skip", 0) + meta.get("ref", 0)
+                reuse_pct = round((reused * 100.0) / total_tiles, 1) if total_tiles > 0 else 0.0
+                meta["auto_selected"] = "tile_probe" if plan.get("probing") else "tile"
+                meta["reuse_pct"] = reuse_pct
+                if not meta.get("reset", False) and total_tiles > 0:
+                    if reuse_pct < self.auto_min_reuse_pct:
+                        if plan.get("probing"):
+                            self._probe_interval = min(self.auto_max_probe_every, self._probe_interval * 2)
+                        else:
+                            self._probe_interval = self.auto_probe_every
+                        self._auto_mode = "full"
+                        self._full_since_probe = 0
+                    else:
+                        self._auto_mode = "tile"
+                        self._probe_interval = self.auto_probe_every
+                        self._full_since_probe = 0
+            else:
+                self._full_since_probe += 1
+                meta["auto_selected"] = "full"
+                meta["reuse_pct"] = None
+        return meta
+
+    def _xshot(self, cmd: str, out_path: str, use_cache: bool = False, skip_if_unchanged: bool = True, return_image: bool = False):
         qs = urllib.parse.urlencode({"cmd": cmd})
         t0 = time.monotonic()
         st, _, body = self.cli._request("GET", f"/xshot?{qs}")
@@ -343,6 +436,7 @@ class SmartShotClient:
             body, out_path,
             cache=(self.cache if use_cache else None),
             skip_if_unchanged=skip_if_unchanged,
+            return_image=return_image,
         )
         t2 = time.monotonic()
         meta["http_ms"] = round((t1 - t0) * 1000.0, 1)
@@ -350,40 +444,17 @@ class SmartShotClient:
         meta["total_ms"] = round((t2 - t0) * 1000.0, 1)
         return meta
 
-    def _adaptive_shot(self, fmt: str, out_path: str, mode: str, codec: str, accel: int, skip_if_unchanged: bool):
-        if mode != "auto":
-            if mode == "tile":
-                cmd = f"SHOT tile {fmt} {codec} {accel} 1 1 {self.cache.frame_id} {self.cache.dict_gen}"
-                return self._xshot(cmd, out_path, use_cache=True, skip_if_unchanged=skip_if_unchanged)
-            return self._xshot(f"SHOT full {fmt} 1 {codec} {accel}", out_path, use_cache=False, skip_if_unchanged=False)
-
-        probing = False
-        chosen = self._auto_mode
-        if chosen == "full" and self._full_since_probe >= self.auto_probe_every:
-            chosen = "tile"
-            probing = True
-
-        if chosen == "tile":
-            cmd = f"SHOT tile {fmt} {codec} {accel} 1 1 {self.cache.frame_id} {self.cache.dict_gen}"
-            meta = self._xshot(cmd, out_path, use_cache=True, skip_if_unchanged=skip_if_unchanged)
-            total_tiles = meta.get("skip", 0) + meta.get("ref", 0) + meta.get("new", 0)
-            reused = meta.get("skip", 0) + meta.get("ref", 0)
-            reuse_pct = round((reused * 100.0) / total_tiles, 1) if total_tiles > 0 else 0.0
-            meta["auto_selected"] = "tile_probe" if probing else "tile"
-            meta["reuse_pct"] = reuse_pct
-            if not meta.get("reset", False) and total_tiles > 0:
-                if reuse_pct < self.auto_min_reuse_pct:
-                    self._auto_mode = "full"
-                    self._full_since_probe = 0
-                else:
-                    self._auto_mode = "tile"
-                    self._full_since_probe = 0
-            return meta
-
-        meta = self._xshot(f"SHOT full {fmt} 1 {codec} {accel}", out_path, use_cache=False, skip_if_unchanged=False)
-        self._full_since_probe += 1
-        meta["auto_selected"] = "full"
-        meta["reuse_pct"] = None
+    def _adaptive_shot(self, fmt: str, out_path: str, mode: str, codec: str, accel: int, skip_if_unchanged: bool, return_image: bool = False):
+        plan = self.next_hd_cmd(fmt=fmt, mode=mode, codec=codec, accel=accel)
+        qs = urllib.parse.urlencode({"cmd": plan["cmd"]})
+        t0 = time.monotonic()
+        st, _, body = self.cli._request("GET", f"/xshot?{qs}")
+        t1 = time.monotonic()
+        if st != 200:
+            raise RuntimeError(f"/xshot HTTP {st}: {body[:200]}")
+        meta = self.decode_hd_payload(body, plan, out_path=out_path, skip_if_unchanged=skip_if_unchanged, return_image=return_image)
+        meta["http_ms"] = round((t1 - t0) * 1000.0, 1)
+        meta["total_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
         return meta
 
     def state(self) -> dict:

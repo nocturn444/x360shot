@@ -34,6 +34,7 @@ from typing import Optional
 
 from PIL import Image, ImageChops
 
+from perception import SessionTracker, crop_local_image, render_vlm_image
 from x360shot_client import SmartShotClient
 
 # Verified from WirelessInput360/XboxPlugin/WirelessInput360/main.cpp
@@ -72,11 +73,15 @@ BUTTON_MAP = {
 VALID_BUTTONS = set(BUTTON_MAP.keys())
 
 _ALLOWED_SEQ_KEYS = {
-    "cmd", "sleep_ms", "wait_ms", "hold_ms", "ms", "addr",
+    "cmd", "sleep_ms", "wait_ms", "hold_ms", "ms", "addr", "min_pkts",
     "btn", "press", "buttons", "hex", "lx", "ly", "rx", "ry", "lt", "rt", "neutral",
 }
 _INPUT_KEYS = {"btn", "press", "buttons", "hex", "lx", "ly", "rx", "ry", "lt", "rt", "neutral"}
 _HEX_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{8}$")
+
+
+class EndpointUnsupportedError(RuntimeError):
+    """Raised when a bridge v4/v5 does not implement a v6 endpoint (/act or /pilot)."""
 
 
 def resolve_target_addr(target: str) -> str:
@@ -92,6 +97,73 @@ def resolve_target_addr(target: str) -> str:
     if _HEX_ADDR_RE.match(t):
         return t
     raise ValueError(f"Unknown target {target!r} (use 'game', 'aurora', 'slot0'..'slot3', or 0xXXXXXXXX)")
+
+
+def parse_macro_steps(
+    macro,
+    *,
+    target: str = "game",
+    hold_ms: Optional[int] = None,
+    wait_ms: Optional[int] = None,
+) -> list[dict]:
+    """
+    Parse compact macro syntax into validated /seq steps.
+
+    Examples:
+      "a"                    -> single press A
+      "down,down,down,a"     -> 4 sequential presses in 1 RTT
+      "right:850"            -> hold right for 850 ms
+      "rb+right:300:200"     -> hold RB+RIGHT for 300 ms, wait 200 ms
+      "sleep:500"            -> sleep 500 ms
+      "down*3,a"             -> repeat down 3 times then press A
+      [{"buttons": [...]}]   -> passed through directly
+    """
+    if isinstance(macro, list):
+        validate_seq_steps(macro)
+        return macro
+    if not isinstance(macro, str) or not macro.strip():
+        raise ValueError("macro must be a non-empty string or list of step dicts")
+
+    addr = resolve_target_addr(target)
+    is_dash = (addr == SLOT0_ADDR)
+    def_hold = int(hold_ms) if hold_ms is not None else (110 if is_dash else 300)
+    def_wait = int(wait_ms) if wait_ms is not None else (130 if is_dash else 300)
+
+    steps: list[dict] = []
+    for raw_tok in macro.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        repeat = 1
+        if "*" in tok:
+            tok_base, rep_s = tok.rsplit("*", 1)
+            if not rep_s.strip().isdigit():
+                raise ValueError(f"Invalid repeat count in macro token {tok!r}")
+            repeat = max(1, min(32, int(rep_s.strip())))
+            tok = tok_base.strip()
+
+        parts = [p.strip() for p in tok.split(":")]
+        head = parts[0].lower()
+        if head in ("sleep", "wait"):
+            ms = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 300
+            for _ in range(repeat):
+                steps.append({"sleep_ms": ms})
+            continue
+
+        btns = [b.strip().lower() for b in head.split("+") if b.strip()]
+        if not btns:
+            raise ValueError(f"Empty button expression in macro token {raw_tok!r}")
+        for b in btns:
+            if b not in VALID_BUTTONS:
+                raise ValueError(f"Unknown button {b!r} in macro token {raw_tok!r}")
+
+        h_ms = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else def_hold
+        w_ms = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else def_wait
+        for _ in range(repeat):
+            steps.append({"buttons": btns, "hold_ms": h_ms, "wait_ms": w_ms})
+
+    validate_seq_steps(steps)
+    return steps
 
 
 def validate_seq_steps(steps: list) -> None:
@@ -236,6 +308,11 @@ class BridgeClient:
                 data = r.read()
                 resp_hdrs = {k.lower(): v for k, v in r.getheaders()}
                 return r.status, resp_hdrs, data
+            except TimeoutError:
+                self.close()
+                # Never retry non-idempotent POSTs after a timeout (action may already have executed)
+                if method.upper() != "GET" or attempt == 1:
+                    raise
             except (OSError, http.client.HTTPException):
                 self.close()
                 if attempt == 1:
@@ -300,9 +377,41 @@ class BridgeClient:
             raise RuntimeError(f"/xshot_cmd HTTP {st}: {body[:240]}")
         return json.loads(body).get("reply", "")
 
+    def act(self, payload: dict) -> tuple[Optional[bytes], dict, dict]:
+        """Call bridge v6 POST /act (1-RTT compound action + settle + X3S1 shot)."""
+        body_bytes = json.dumps(payload).encode()
+        st, hdrs, body = self._request(
+            "POST", "/act", body=body_bytes,
+            headers={"Content-Type": "application/json"},
+        )
+        if st == 404:
+            raise EndpointUnsupportedError("Bridge does not support POST /act (upgrade to xbox_bridge_v6.py)")
+        if st != 200:
+            raise RuntimeError(f"/act HTTP {st}: {body[:240]}")
+        if "x-act-meta" in hdrs:
+            meta = json.loads(hdrs["x-act-meta"])
+            return body, hdrs, meta
+        return None, hdrs, json.loads(body)
+
+    def pilot(self, payload: dict) -> tuple[Optional[bytes], dict, dict]:
+        """Call bridge v6 POST /pilot (LAN closed-loop hold_until / tap_until / wait_settled)."""
+        body_bytes = json.dumps(payload).encode()
+        st, hdrs, body = self._request(
+            "POST", "/pilot", body=body_bytes,
+            headers={"Content-Type": "application/json"},
+        )
+        if st == 404:
+            raise EndpointUnsupportedError("Bridge does not support POST /pilot (upgrade to xbox_bridge_v6.py)")
+        if st != 200:
+            raise RuntimeError(f"/pilot HTTP {st}: {body[:240]}")
+        if "x-pilot-meta" in hdrs:
+            meta = json.loads(hdrs["x-pilot-meta"])
+            return body, hdrs, meta
+        return None, hdrs, json.loads(body)
+
     def ls(self, path: str = "USB0:\\") -> list:
         norm = _normalize_xbox_dir(path)
-        # Prefer bridge v5 GET /ls (no double-escaping), fall back cleanly on v4.
+        # Prefer bridge v5+ GET /ls (no double-escaping), fall back cleanly on v4.
         if self.bridge_version is None or self.bridge_version >= 5:
             qs = urllib.parse.urlencode({"path": norm})
             st, _, body = self._request("GET", f"/ls?{qs}")
@@ -318,15 +427,19 @@ class BridgeClient:
 
 
 class XboxAgent:
-    """Ergonomic high-level agent API wrapping BridgeClient + SmartShotClient."""
+    """Ergonomic high-level agent API wrapping BridgeClient + SmartShotClient + SessionTracker."""
 
-    def __init__(self, bridge: BridgeClient):
+    def __init__(self, bridge: BridgeClient, state_file: Optional[str] = None):
         self.bridge = bridge
         self.shots = SmartShotClient(bridge)
+        self.tracker = SessionTracker(state_file=state_file)
         self._slot_poll_ok: set[str] = set()
         self._last_frame_path: Optional[str] = None
         self._last_frame_roi: Optional[tuple[int, int, int, int]] = None
         self._last_frame_ts: float = 0.0
+        self._prev_hd_img: Optional[Image.Image] = None
+        self._supports_v6_act: Optional[bool] = None
+        self._supports_v6_pilot: Optional[bool] = None
 
     def _clear_frame_cache(self):
         self._last_frame_path = None
@@ -345,7 +458,8 @@ class XboxAgent:
         token: Optional[str] = None,
         url_file: Optional[str] = None,
         token_file: Optional[str] = None,
-        timeout: float = 20.0,
+        state_file: Optional[str] = None,
+        timeout: float = 35.0,
     ) -> "XboxAgent":
         u = url or os.environ.get("XBOX_BRIDGE_URL")
         uf = url_file or os.environ.get("XBOX_URL_FILE")
@@ -359,7 +473,11 @@ class XboxAgent:
         if not t and tf and os.path.exists(tf):
             t = open(tf, "r", encoding="utf-8").read().strip()
 
-        return cls(BridgeClient(u, token=t, timeout=timeout))
+        sf = state_file or os.environ.get("XBOX_STATE_FILE")
+        if not sf and uf:
+            sf = os.path.join(os.path.dirname(os.path.abspath(uf)), "xbox_session_state.json")
+
+        return cls(BridgeClient(u, token=t, timeout=timeout), state_file=sf)
 
     def health(self) -> dict:
         return self.bridge.health()
@@ -390,10 +508,10 @@ class XboxAgent:
             "state_us": int(kv["state_us"]) if kv.get("state_us", "").isdigit() else None,
             "http_ms": meta["http_ms"],
         }
-        if "s0" in kv:
-            out["slot0"] = _parse_slot_hex(kv["s0"])
-        if "s1" in kv:
-            out["slot1"] = _parse_slot_hex(kv["s1"])
+        for sidx in range(4):
+            key = f"s{sidx}"
+            if key in kv:
+                out[f"slot{sidx}"] = _parse_slot_hex(kv[key])
         return out
 
     def fps(self, dur_ms: int = 2000) -> dict:
@@ -443,6 +561,7 @@ class XboxAgent:
         self.shots.reset_auto()
         self._slot_poll_ok.clear()
         self._clear_frame_cache()
+        self._prev_hd_img = None
         return res
 
     # --- Screenshot helpers ---
@@ -632,12 +751,588 @@ class XboxAgent:
             "verify_overhead_ms": round(before_ms + meta_after["total_ms"] + t_state + diff_ms, 1),
         }
 
+    # --- Layer 1 + Layer 2: Single-RTT compound actions, LAN pilot, anti-loop VLM view, 0-ms zoom ---
+
+    def _finalize_vlm_turn(
+        self,
+        *,
+        action_label: str,
+        hd_img: Image.Image,
+        out_path: str,
+        shot_meta: dict,
+        extra: dict,
+        stop_reason: Optional[str] = None,
+        pkt_delta: Optional[int] = None,
+        is_action: bool = True,
+        grid: bool = True,
+        max_w: int = 768,
+        raw_path: Optional[str] = None,
+    ) -> dict:
+        if raw_path:
+            os.makedirs(os.path.dirname(os.path.abspath(raw_path)) or ".", exist_ok=True)
+            hd_img.save(raw_path, format="PNG", compress_level=1)
+
+        perc = self.tracker.record(
+            action_label,
+            hd_img,
+            self._prev_hd_img,
+            stop_reason=stop_reason,
+            is_action=is_action,
+        )
+        self._prev_hd_img = hd_img
+
+        vlm = render_vlm_image(
+            hd_img,
+            out_path,
+            turn=perc["turn"],
+            action_label=action_label,
+            diff=perc["diff"],
+            stop_reason=stop_reason,
+            loop_turn=perc["loop_turn"],
+            stuck=perc["stuck"],
+            pkt_delta=pkt_delta,
+            grid=grid,
+            max_w=max_w,
+        )
+        out = {
+            "turn": perc["turn"],
+            "action": action_label,
+            "vlm_path": vlm["vlm_path"],
+            "vlm_size": vlm["vlm_size"],
+            "status_tag": vlm["status_tag"],
+            "luma": perc["luma"],
+            "pct_changed": perc["diff"]["pct_changed"] if perc["diff"] else None,
+            "bbox_changed": perc["diff"]["bbox_changed"] if perc["diff"] else None,
+            "stuck": perc["stuck"],
+            "consecutive_stuck": perc["consecutive_stuck"],
+            "loop_turn": perc["loop_turn"],
+            "advice": perc["advice"],
+            "pkt_delta": pkt_delta,
+            "wire_bytes": shot_meta.get("wire_bytes"),
+            "reuse_pct": shot_meta.get("reuse_pct"),
+            "auto_selected": shot_meta.get("auto_selected"),
+            "recent": perc["recent"],
+        }
+        out.update(extra)
+        return out
+
+    def look(
+        self,
+        out_path: str,
+        *,
+        raw_path: Optional[str] = None,
+        grid: bool = True,
+        max_w: int = 768,
+        settle: bool = False,
+        mode: str = "auto",
+    ) -> dict:
+        """Capture current screen (warm HD tile/auto) and render annotated 768x460 VLM PNG."""
+        t0 = time.monotonic()
+        shot_meta = None
+        bridge_meta = None
+        if settle and self._supports_v6_act is not False:
+            plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1)
+            try:
+                body, _, bridge_meta = self.bridge.act({
+                    "steps": [],
+                    "settle": True,
+                    "verify_poll": False,
+                    "shot_cmd": plan["cmd"],
+                })
+                self._supports_v6_act = True
+                if body is not None:
+                    shot_meta = self.shots.decode_hd_payload(body, plan, out_path=None, skip_if_unchanged=True, return_image=True)
+            except EndpointUnsupportedError:
+                self._supports_v6_act = False
+
+        if shot_meta is None:
+            shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
+
+        hd_img = shot_meta.get("image") or self.shots.last_hd_img
+        if hd_img is None:
+            raise RuntimeError("No HD image available from look()")
+        total_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return self._finalize_vlm_turn(
+            action_label="look",
+            hd_img=hd_img,
+            out_path=out_path,
+            shot_meta=shot_meta,
+            extra={"total_ms": total_ms, "bridge": bridge_meta},
+            is_action=False,
+            grid=grid,
+            max_w=max_w,
+            raw_path=raw_path,
+        )
+
+    def act(
+        self,
+        macro,
+        out_path: str,
+        *,
+        target: str = "game",
+        hold_ms: Optional[int] = None,
+        wait_ms: Optional[int] = None,
+        settle: bool = True,
+        settle_max_ms: int = 1000,
+        verify_poll: bool = True,
+        grid: bool = True,
+        max_w: int = 768,
+        raw_path: Optional[str] = None,
+        mode: str = "auto",
+    ) -> dict:
+        """
+        Execute a button or macro sequence + anti-fade settle + HD tile shot in 1 HTTPS RTT
+        (via bridge v6 POST /act, with automatic fallback to v4/v5 /seq + /xshot),
+        then render an annotated 768x460 VLM PNG with anti-loop/stuck detection.
+        """
+        t0 = time.monotonic()
+        addr = resolve_target_addr(target)
+        steps = parse_macro_steps(macro, target=target, hold_ms=hold_ms, wait_ms=wait_ms)
+        label = macro if isinstance(macro, str) else f"seq({len(steps)})"
+        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1)
+
+        shot_meta = None
+        bridge_meta = None
+        used_v6 = False
+        pkt_delta = None
+
+        if self._supports_v6_act is not False:
+            try:
+                body, _, bridge_meta = self.bridge.act({
+                    "addr": addr,
+                    "target": target,
+                    "steps": steps,
+                    "auto_neutral": True,
+                    "verify_poll": verify_poll,
+                    "use_press_sync": True,
+                    "settle": settle,
+                    "settle_max_ms": settle_max_ms,
+                    "shot_cmd": plan["cmd"],
+                })
+                self._supports_v6_act = True
+                used_v6 = True
+                pkt_delta = bridge_meta.get("pkt_delta")
+                if body is None:
+                    raise RuntimeError("Bridge /act returned no screenshot payload")
+                shot_meta = self.shots.decode_hd_payload(body, plan, out_path=None, skip_if_unchanged=True, return_image=True)
+            except EndpointUnsupportedError:
+                self._supports_v6_act = False
+
+        if not used_v6:
+            # Automatic fallback for bridge v4/v5
+            self.bridge.seq(steps, addr=addr, auto_neutral=True)
+            shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
+
+        hd_img = shot_meta.get("image") or self.shots.last_hd_img
+        if hd_img is None:
+            raise RuntimeError("No HD image decoded after act()")
+
+        self._clear_frame_cache()
+        total_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return self._finalize_vlm_turn(
+            action_label=label,
+            hd_img=hd_img,
+            out_path=out_path,
+            shot_meta=shot_meta,
+            extra={
+                "used_v6_act": used_v6,
+                "used_press_sync": bool(bridge_meta and bridge_meta.get("used_press_sync")),
+                "steps": len(steps),
+                "total_ms": total_ms,
+                "lan_ms": bridge_meta.get("lan_total_ms") if bridge_meta else None,
+            },
+            pkt_delta=pkt_delta,
+            is_action=True,
+            grid=grid,
+            max_w=max_w,
+            raw_path=raw_path,
+        )
+
+    def walk(
+        self,
+        buttons,
+        out_path: str,
+        *,
+        target: str = "game",
+        max_ms: int = 2500,
+        min_ms: int = 220,
+        poll_ms: int = 100,
+        stop_on=("wall", "room_change"),
+        wall_pct: float = 1.2,
+        room_pct: float = 45.0,
+        settle: bool = True,
+        grid: bool = True,
+        max_w: int = 768,
+        mode: str = "auto",
+    ) -> dict:
+        """
+        Layer 2 LAN pilot (hold_until): hold direction/button in LAN at ~10-20 Hz until hitting a wall,
+        changing rooms/screens, or max_ms. Falls back to a timed hold on bridge v4/v5.
+        """
+        t0 = time.monotonic()
+        addr = resolve_target_addr(target)
+        btn_list = [b.strip().lower() for b in (buttons.split("+") if isinstance(buttons, str) else buttons) if str(b).strip()]
+        for b in btn_list:
+            if b not in VALID_BUTTONS:
+                raise ValueError(f"Unknown button {b!r}")
+        label = f"walk({'+'.join(btn_list)})"
+        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1)
+
+        pilot_meta = None
+        shot_meta = None
+        stop_reason = None
+        pkt_delta = None
+
+        if self._supports_v6_pilot is not False:
+            try:
+                body, _, pilot_meta = self.bridge.pilot({
+                    "mode": "hold_until",
+                    "addr": addr,
+                    "target": target,
+                    "buttons": btn_list,
+                    "max_ms": int(max_ms),
+                    "min_ms": int(min_ms),
+                    "poll_ms": int(poll_ms),
+                    "stop_on": list(stop_on),
+                    "wall_pct": float(wall_pct),
+                    "room_pct": float(room_pct),
+                    "settle": bool(settle),
+                    "shot_cmd": plan["cmd"],
+                })
+                self._supports_v6_pilot = True
+                stop_reason = pilot_meta.get("stop_reason")
+                pkt_delta = pilot_meta.get("pkt_delta")
+                shot_meta = self.shots.decode_hd_payload(body, plan, out_path=None, skip_if_unchanged=True, return_image=True)
+            except EndpointUnsupportedError:
+                self._supports_v6_pilot = False
+
+        if shot_meta is None:
+            # Fallback for bridge v4/v5: timed hold capped at 900 ms
+            fb_ms = min(int(max_ms), 900)
+            self.bridge.seq([{"buttons": btn_list, "hold_ms": fb_ms, "wait_ms": 200}], addr=addr, auto_neutral=True)
+            stop_reason = "fallback_timed"
+            shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
+
+        hd_img = shot_meta.get("image") or self.shots.last_hd_img
+        if hd_img is None:
+            raise RuntimeError("No HD image decoded after walk()")
+        total_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return self._finalize_vlm_turn(
+            action_label=label,
+            hd_img=hd_img,
+            out_path=out_path,
+            shot_meta=shot_meta,
+            extra={
+                "stop_reason": stop_reason,
+                "used_v6_pilot": pilot_meta is not None,
+                "polls": pilot_meta.get("polls") if pilot_meta else 0,
+                "probe_method": pilot_meta.get("probe_method") if pilot_meta else None,
+                "pilot_ms": pilot_meta.get("elapsed_ms") if pilot_meta else None,
+                "total_ms": total_ms,
+            },
+            stop_reason=stop_reason,
+            pkt_delta=pkt_delta,
+            is_action=True,
+            grid=grid,
+            max_w=max_w,
+        )
+
+    def tap_until(
+        self,
+        buttons,
+        out_path: str,
+        *,
+        target: str = "game",
+        max_taps: int = 8,
+        hold_ms: Optional[int] = None,
+        wait_ms: Optional[int] = None,
+        stop_on=("no_change", "big_change"),
+        grid: bool = True,
+        max_w: int = 768,
+        mode: str = "auto",
+    ) -> dict:
+        """Layer 2 LAN pilot (tap_until): repeat menu/action taps in LAN until end-of-list or screen change."""
+        t0 = time.monotonic()
+        addr = resolve_target_addr(target)
+        btn_list = [b.strip().lower() for b in (buttons.split("+") if isinstance(buttons, str) else buttons) if str(b).strip()]
+        for b in btn_list:
+            if b not in VALID_BUTTONS:
+                raise ValueError(f"Unknown button {b!r}")
+        label = f"tap_until({'+'.join(btn_list)}x{max_taps})"
+        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1)
+
+        req = {
+            "mode": "tap_until",
+            "addr": addr,
+            "target": target,
+            "buttons": btn_list,
+            "max_taps": int(max_taps),
+            "stop_on": list(stop_on),
+            "shot_cmd": plan["cmd"],
+        }
+        if hold_ms is not None:
+            req["hold_ms"] = int(hold_ms)
+        if wait_ms is not None:
+            req["wait_ms"] = int(wait_ms)
+
+        pilot_meta = None
+        shot_meta = None
+        stop_reason = None
+        pkt_delta = None
+
+        if self._supports_v6_pilot is not False:
+            try:
+                body, _, pilot_meta = self.bridge.pilot(req)
+                self._supports_v6_pilot = True
+                stop_reason = pilot_meta.get("stop_reason")
+                pkt_delta = pilot_meta.get("pkt_delta")
+                shot_meta = self.shots.decode_hd_payload(body, plan, out_path=None, skip_if_unchanged=True, return_image=True)
+            except EndpointUnsupportedError:
+                self._supports_v6_pilot = False
+
+        if shot_meta is None:
+            is_dash = (addr == SLOT0_ADDR)
+            h_ms = hold_ms if hold_ms is not None else (110 if is_dash else 300)
+            w_ms = wait_ms if wait_ms is not None else (130 if is_dash else 300)
+            steps = [{"buttons": btn_list, "hold_ms": h_ms, "wait_ms": w_ms}] * int(max_taps)
+            self.bridge.seq(steps, addr=addr, auto_neutral=True)
+            stop_reason = "fallback_seq"
+            shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
+
+        hd_img = shot_meta.get("image") or self.shots.last_hd_img
+        if hd_img is None:
+            raise RuntimeError("No HD image decoded after tap_until()")
+        total_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return self._finalize_vlm_turn(
+            action_label=label,
+            hd_img=hd_img,
+            out_path=out_path,
+            shot_meta=shot_meta,
+            extra={
+                "stop_reason": stop_reason,
+                "taps_done": pilot_meta.get("taps_done") if pilot_meta else max_taps,
+                "used_v6_pilot": pilot_meta is not None,
+                "total_ms": total_ms,
+            },
+            stop_reason=stop_reason,
+            pkt_delta=pkt_delta,
+            is_action=True,
+            grid=grid,
+            max_w=max_w,
+        )
+
+    def wait_settled(
+        self,
+        out_path: str,
+        *,
+        max_ms: int = 4000,
+        poll_ms: int = 150,
+        stable_polls: int = 2,
+        grid: bool = True,
+        max_w: int = 768,
+        mode: str = "auto",
+    ) -> dict:
+        """Layer 2 LAN pilot (wait_settled): wait in LAN for fades/loading to finish, then return clean VLM PNG."""
+        t0 = time.monotonic()
+        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1)
+        pilot_meta = None
+        shot_meta = None
+        stop_reason = None
+
+        if self._supports_v6_pilot is not False:
+            try:
+                body, _, pilot_meta = self.bridge.pilot({
+                    "mode": "wait_settled",
+                    "max_ms": int(max_ms),
+                    "poll_ms": int(poll_ms),
+                    "stable_polls": int(stable_polls),
+                    "shot_cmd": plan["cmd"],
+                })
+                self._supports_v6_pilot = True
+                stop_reason = pilot_meta.get("stop_reason")
+                shot_meta = self.shots.decode_hd_payload(body, plan, out_path=None, skip_if_unchanged=True, return_image=True)
+            except EndpointUnsupportedError:
+                self._supports_v6_pilot = False
+
+        if shot_meta is None:
+            time.sleep(min(max_ms, 1000) / 1000.0)
+            stop_reason = "fallback_sleep"
+            shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
+
+        hd_img = shot_meta.get("image") or self.shots.last_hd_img
+        if hd_img is None:
+            raise RuntimeError("No HD image decoded after wait_settled()")
+        total_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return self._finalize_vlm_turn(
+            action_label="wait_settled",
+            hd_img=hd_img,
+            out_path=out_path,
+            shot_meta=shot_meta,
+            extra={
+                "stop_reason": stop_reason,
+                "polls": pilot_meta.get("polls") if pilot_meta else 0,
+                "used_v6_pilot": pilot_meta is not None,
+                "total_ms": total_ms,
+            },
+            stop_reason=stop_reason,
+            is_action=False,
+            grid=grid,
+            max_w=max_w,
+        )
+
+    def crop_local(self, out_path: str, spec: str, scale: int = 1) -> dict:
+        """Zero-network 1:1 crop from the cached 1280x720 HD frame in RAM (by cell 'C2:E3' or 'x,y,w,h')."""
+        hd_img = self.shots.last_hd_img
+        if hd_img is None:
+            # Fetch once if daemon has no cached frame yet
+            meta = self.shots._adaptive_shot("rgb565", None, mode="auto", codec="rle", accel=1, skip_if_unchanged=False, return_image=True)
+            hd_img = meta.get("image") or self.shots.last_hd_img
+        if hd_img is None:
+            raise RuntimeError("No cached HD frame available for crop_local")
+        return crop_local_image(hd_img, spec, out_path, scale=scale)
+
+    def history(self) -> dict:
+        return {
+            "turn": self.tracker.turn,
+            "consecutive_stuck": self.tracker.consecutive_stuck,
+            "notes": list(self.tracker.notes),
+            "history": list(self.tracker.history[-12:]),
+        }
+
+    def add_note(self, text: str) -> dict:
+        self.tracker.add_note(text)
+        return {"ok": True, "notes": list(self.tracker.notes[-10:])}
+
+    def reset_session(self) -> dict:
+        self.tracker.reset()
+        self._prev_hd_img = None
+        return {"ok": True, "turn": 0}
+
+
+def _resolve_daemon_sock(args) -> Optional[str]:
+    if getattr(args, "no_daemon", False) or os.environ.get("XBOX_NO_DAEMON") == "1":
+        return None
+    from xbox_daemon import normalize_sock_path
+
+    if getattr(args, "sock", None):
+        return normalize_sock_path(args.sock)
+    if os.environ.get("XBOX_DAEMON_SOCK"):
+        return normalize_sock_path(os.environ["XBOX_DAEMON_SOCK"])
+    uf = getattr(args, "url_file", None) or os.environ.get("XBOX_URL_FILE")
+    if uf:
+        return normalize_sock_path(os.path.join(os.path.dirname(os.path.abspath(uf)), "xbox_daemon.sock"))
+    return None
+
+
+def _build_daemon_rpc_args(args) -> dict:
+    cmd = args.cmd
+    if cmd in ("health", "ensure", "state", "temps", "title", "history", "reset_session"):
+        return {}
+    if cmd == "fps":
+        return {"ms": args.ms}
+    if cmd == "ls":
+        return {"path": args.path}
+    if cmd == "launch":
+        return {"xex_path": args.xex_path}
+    if cmd in ("nav", "std"):
+        return {"out": os.path.abspath(args.out)}
+    if cmd in ("hd", "lossless"):
+        return {"out": os.path.abspath(args.out), "mode": args.mode}
+    if cmd == "crop":
+        return {"out": os.path.abspath(args.out), "x": args.x, "y": args.y, "w": args.w, "h": args.h}
+    if cmd == "press":
+        btns = [b.strip() for b in args.buttons.split(",") if b.strip()]
+        return {"buttons": btns, "target": args.target, "hold_ms": args.hold_ms, "wait_ms": args.wait_ms}
+    if cmd == "press_confirm":
+        btns = [b.strip() for b in args.buttons.split(",") if b.strip()]
+        return {
+            "buttons": btns,
+            "before": os.path.abspath(args.before),
+            "after": os.path.abspath(args.after),
+            "target": args.target,
+            "hold_ms": args.hold_ms,
+            "wait_ms": args.wait_ms,
+            "baseline": args.baseline,
+            "reuse_last": not args.no_reuse,
+            "verify_poll": args.verify_poll,
+        }
+    if cmd == "look":
+        return {
+            "out": os.path.abspath(args.out),
+            "raw_path": os.path.abspath(args.raw) if args.raw else None,
+            "grid": not args.no_grid,
+            "max_w": args.max_w,
+            "settle": args.settle,
+            "mode": args.mode,
+        }
+    if cmd == "act":
+        return {
+            "macro": args.macro,
+            "out": os.path.abspath(args.out),
+            "target": args.target,
+            "hold_ms": args.hold_ms,
+            "wait_ms": args.wait_ms,
+            "settle": not args.no_settle,
+            "settle_max_ms": args.settle_max_ms,
+            "verify_poll": not args.no_poll,
+            "grid": not args.no_grid,
+            "max_w": args.max_w,
+            "raw_path": os.path.abspath(args.raw) if args.raw else None,
+            "mode": args.mode,
+        }
+    if cmd == "walk":
+        stop_on = [s.strip() for s in args.stop.split(",") if s.strip()]
+        return {
+            "buttons": args.buttons,
+            "out": os.path.abspath(args.out),
+            "target": args.target,
+            "max_ms": args.max_ms,
+            "min_ms": args.min_ms,
+            "poll_ms": args.poll_ms,
+            "stop_on": stop_on,
+            "wall_pct": args.wall_pct,
+            "room_pct": args.room_pct,
+            "settle": not args.no_settle,
+            "grid": not args.no_grid,
+            "max_w": args.max_w,
+        }
+    if cmd == "tap_until":
+        stop_on = [s.strip() for s in args.stop.split(",") if s.strip()]
+        return {
+            "buttons": args.buttons,
+            "out": os.path.abspath(args.out),
+            "target": args.target,
+            "max_taps": args.max_taps,
+            "hold_ms": args.hold_ms,
+            "wait_ms": args.wait_ms,
+            "stop_on": stop_on,
+            "grid": not args.no_grid,
+            "max_w": args.max_w,
+        }
+    if cmd == "wait_settled":
+        return {
+            "out": os.path.abspath(args.out),
+            "max_ms": args.max_ms,
+            "poll_ms": args.poll_ms,
+            "stable_polls": args.stable_polls,
+            "grid": not args.no_grid,
+            "max_w": args.max_w,
+        }
+    if cmd == "zoom":
+        return {"out": os.path.abspath(args.out), "spec": args.spec, "scale": args.scale}
+    if cmd == "note":
+        return {"text": args.text}
+    raise ValueError(cmd)
+
 
 def _main(argv=None):
-    p = argparse.ArgumentParser(description="Xbox 360 agent CLI (Termux bridge v4/v5 + x360shot v4d)")
+    p = argparse.ArgumentParser(description="Xbox 360 agent CLI (Termux bridge v4/v5/v6 + x360shot v4d/v5 + warm daemon)")
     p.add_argument("--url", default=None)
     p.add_argument("--token-file", default=None)
     p.add_argument("--url-file", default=None)
+    p.add_argument("--state-file", default=None)
+    p.add_argument("--sock", default=None, help="Unix socket path for warm xbox_daemon (auto-derived from --url-file)")
+    p.add_argument("--no-daemon", action="store_true", help="Disable auto-daemon and run one-shot in current process")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("health")
@@ -645,10 +1340,75 @@ def _main(argv=None):
     sub.add_parser("state")
     sub.add_parser("temps")
     sub.add_parser("title")
+    sub.add_parser("history")
+    sub.add_parser("reset_session")
+    pnote = sub.add_parser("note"); pnote.add_argument("text")
     pfps = sub.add_parser("fps"); pfps.add_argument("ms", type=int, nargs="?", default=2000)
     pls = sub.add_parser("ls"); pls.add_argument("path", nargs="?", default="USB0:\\")
     pla = sub.add_parser("launch"); pla.add_argument("xex_path")
 
+    # Fast Layer 1 + Layer 2 commands
+    plook = sub.add_parser("look", help="Capture warm HD frame -> annotated 768x460 VLM PNG")
+    plook.add_argument("out")
+    plook.add_argument("--raw", default=None, help="Optional path to also save raw 1280x720 PNG")
+    plook.add_argument("--no-grid", action="store_true")
+    plook.add_argument("--max-w", type=int, default=768)
+    plook.add_argument("--settle", action="store_true")
+    plook.add_argument("--mode", default="auto", choices=("auto", "tile", "full"))
+
+    pact = sub.add_parser("act", help="1-RTT macro action + settle + annotated VLM PNG (e.g. 'down*3,a')")
+    pact.add_argument("macro", help="Macro string, e.g. 'a', 'down*3,a', 'right:800', 'rb+right'")
+    pact.add_argument("out")
+    pact.add_argument("--target", default="game")
+    pact.add_argument("--hold-ms", type=int, default=None)
+    pact.add_argument("--wait-ms", type=int, default=None)
+    pact.add_argument("--no-settle", action="store_true")
+    pact.add_argument("--settle-max-ms", type=int, default=1000)
+    pact.add_argument("--no-poll", action="store_true")
+    pact.add_argument("--no-grid", action="store_true")
+    pact.add_argument("--max-w", type=int, default=768)
+    pact.add_argument("--raw", default=None)
+    pact.add_argument("--mode", default="auto", choices=("auto", "tile", "full"))
+
+    pwalk = sub.add_parser("walk", help="LAN pilot hold_until: hold direction until wall/room_change/max_ms")
+    pwalk.add_argument("buttons", help="Button or combo, e.g. right, up+a")
+    pwalk.add_argument("out")
+    pwalk.add_argument("--target", default="game")
+    pwalk.add_argument("--max-ms", type=int, default=2500)
+    pwalk.add_argument("--min-ms", type=int, default=220)
+    pwalk.add_argument("--poll-ms", type=int, default=100)
+    pwalk.add_argument("--stop", default="wall,room_change", help="Comma-separated: wall,room_change,still,any_change")
+    pwalk.add_argument("--wall-pct", type=float, default=1.2)
+    pwalk.add_argument("--room-pct", type=float, default=45.0)
+    pwalk.add_argument("--no-settle", action="store_true")
+    pwalk.add_argument("--no-grid", action="store_true")
+    pwalk.add_argument("--max-w", type=int, default=768)
+
+    ptap = sub.add_parser("tap_until", help="LAN pilot tap_until: repeat taps until no_change or big_change")
+    ptap.add_argument("buttons")
+    ptap.add_argument("out")
+    ptap.add_argument("--target", default="game")
+    ptap.add_argument("--max-taps", type=int, default=8)
+    ptap.add_argument("--hold-ms", type=int, default=None)
+    ptap.add_argument("--wait-ms", type=int, default=None)
+    ptap.add_argument("--stop", default="no_change,big_change")
+    ptap.add_argument("--no-grid", action="store_true")
+    ptap.add_argument("--max-w", type=int, default=768)
+
+    pws = sub.add_parser("wait_settled", help="LAN pilot wait_settled: wait for fade/loading to settle")
+    pws.add_argument("out")
+    pws.add_argument("--max-ms", type=int, default=4000)
+    pws.add_argument("--poll-ms", type=int, default=150)
+    pws.add_argument("--stable-polls", type=int, default=2)
+    pws.add_argument("--no-grid", action="store_true")
+    pws.add_argument("--max-w", type=int, default=768)
+
+    pzoom = sub.add_parser("zoom", help="0-ms local 1:1 crop from cached HD frame (cell 'C2:E3' or 'x,y,w,h')")
+    pzoom.add_argument("out")
+    pzoom.add_argument("spec", help="Grid cell/range ('C2', 'B2:E4') or pixel rect 'x,y,w,h'")
+    pzoom.add_argument("--scale", type=int, default=1)
+
+    # Classic commands (100% backwards-compatible)
     for name in ("nav", "std"):
         sp = sub.add_parser(name)
         sp.add_argument("out")
@@ -675,7 +1435,26 @@ def _main(argv=None):
     ppc.add_argument("--verify-poll", default="auto", choices=("auto", "always", "never"))
 
     args = p.parse_args(argv)
-    xb = XboxAgent.from_env_or_files(url=args.url, url_file=args.url_file, token_file=args.token_file)
+
+    # Prefer warm local daemon when a socket path is configured or derivable from --url-file
+    sock_path = _resolve_daemon_sock(args)
+    if sock_path:
+        from xbox_daemon import ensure_daemon, send_rpc
+        uf = args.url_file or os.environ.get("XBOX_URL_FILE")
+        tf = args.token_file or os.environ.get("XBOX_TOKEN_FILE")
+        sf = args.state_file or os.environ.get("XBOX_STATE_FILE")
+        if not sf and uf:
+            sf = os.path.join(os.path.dirname(os.path.abspath(uf)), "xbox_session_state.json")
+        ensure_daemon(sock_path, url=args.url, url_file=uf, token_file=tf, state_file=sf)
+        rpc_resp = send_rpc(sock_path, {"op": args.cmd, "args": _build_daemon_rpc_args(args)})
+        if not rpc_resp.get("ok"):
+            raise RuntimeError(rpc_resp.get("error", "xbox_daemon error"))
+        print(json.dumps(rpc_resp["result"], indent=2))
+        return
+
+    xb = XboxAgent.from_env_or_files(
+        url=args.url, url_file=args.url_file, token_file=args.token_file, state_file=args.state_file,
+    )
     try:
         if args.cmd == "health": out = xb.health()
         elif args.cmd == "ensure": out = {"ping": xb.ensure_x360shot()}
@@ -685,6 +1464,38 @@ def _main(argv=None):
         elif args.cmd == "fps": out = xb.fps(args.ms)
         elif args.cmd == "ls": out = {"path": args.path, "lines": xb.ls(args.path)}
         elif args.cmd == "launch": out = xb.launch(args.xex_path)
+        elif args.cmd == "history": out = xb.history()
+        elif args.cmd == "note": out = xb.add_note(args.text)
+        elif args.cmd == "reset_session": out = xb.reset_session()
+        elif args.cmd == "look":
+            out = xb.look(args.out, raw_path=args.raw, grid=(not args.no_grid), max_w=args.max_w, settle=args.settle, mode=args.mode)
+        elif args.cmd == "act":
+            out = xb.act(
+                args.macro, args.out, target=args.target, hold_ms=args.hold_ms, wait_ms=args.wait_ms,
+                settle=(not args.no_settle), settle_max_ms=args.settle_max_ms, verify_poll=(not args.no_poll),
+                grid=(not args.no_grid), max_w=args.max_w, raw_path=args.raw, mode=args.mode,
+            )
+        elif args.cmd == "walk":
+            stop_on = [s.strip() for s in args.stop.split(",") if s.strip()]
+            out = xb.walk(
+                args.buttons, args.out, target=args.target, max_ms=args.max_ms, min_ms=args.min_ms,
+                poll_ms=args.poll_ms, stop_on=stop_on, wall_pct=args.wall_pct, room_pct=args.room_pct,
+                settle=(not args.no_settle), grid=(not args.no_grid), max_w=args.max_w,
+            )
+        elif args.cmd == "tap_until":
+            stop_on = [s.strip() for s in args.stop.split(",") if s.strip()]
+            out = xb.tap_until(
+                args.buttons, args.out, target=args.target, max_taps=args.max_taps,
+                hold_ms=args.hold_ms, wait_ms=args.wait_ms, stop_on=stop_on,
+                grid=(not args.no_grid), max_w=args.max_w,
+            )
+        elif args.cmd == "wait_settled":
+            out = xb.wait_settled(
+                args.out, max_ms=args.max_ms, poll_ms=args.poll_ms, stable_polls=args.stable_polls,
+                grid=(not args.no_grid), max_w=args.max_w,
+            )
+        elif args.cmd == "zoom":
+            out = xb.crop_local(args.out, args.spec, scale=args.scale)
         elif args.cmd == "nav": out = xb.nav(args.out)
         elif args.cmd == "std": out = xb.std(args.out)
         elif args.cmd == "hd": out = xb.hd(args.out, mode=args.mode)
