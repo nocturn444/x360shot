@@ -325,12 +325,14 @@ def estimate_image_tokens(w: int, h: int) -> dict:
 
 class SmartShotClient:
     """Token-, FPS-, and reuse-aware capture helper wrapping BridgeClient (keep-alive HTTPS -> Termux bridge v4/v5/v6)."""
-    def __init__(self, bridge_cli, auto_min_reuse_pct: float = 10.0, auto_probe_every: int = 8):
+    def __init__(self, bridge_cli, auto_min_reuse_pct: float = 10.0, auto_probe_every: int = 8, auto_max_probe_every: int = 64):
         self.cli = bridge_cli
         self.cache = TileSessionCache()
         self.auto_min_reuse_pct = auto_min_reuse_pct
         self.auto_probe_every = auto_probe_every
+        self.auto_max_probe_every = max(auto_probe_every, auto_max_probe_every)
         self._auto_mode = "tile"
+        self._probe_interval = auto_probe_every
         self._full_since_probe = 0
         self.last_hd_img = None
 
@@ -338,6 +340,7 @@ class SmartShotClient:
         """Reset adaptive tile<->full selector (call after launching/switching titles)."""
         self.cache.reset()
         self._auto_mode = "tile"
+        self._probe_interval = self.auto_probe_every
         self._full_since_probe = 0
         self.last_hd_img = None
 
@@ -362,7 +365,7 @@ class SmartShotClient:
 
         probing = False
         chosen = self._auto_mode
-        if chosen == "full" and self._full_since_probe >= self.auto_probe_every:
+        if chosen == "full" and self._full_since_probe >= self._probe_interval:
             chosen = "tile"
             probing = True
 
@@ -406,10 +409,15 @@ class SmartShotClient:
                 meta["reuse_pct"] = reuse_pct
                 if not meta.get("reset", False) and total_tiles > 0:
                     if reuse_pct < self.auto_min_reuse_pct:
+                        if plan.get("probing"):
+                            self._probe_interval = min(self.auto_max_probe_every, self._probe_interval * 2)
+                        else:
+                            self._probe_interval = self.auto_probe_every
                         self._auto_mode = "full"
                         self._full_since_probe = 0
                     else:
                         self._auto_mode = "tile"
+                        self._probe_interval = self.auto_probe_every
                         self._full_since_probe = 0
             else:
                 self._full_since_probe += 1

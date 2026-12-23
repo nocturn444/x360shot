@@ -259,7 +259,7 @@ def render_vlm_image(
 class SessionTracker:
     """Tracks recent turns, perceptual frame hashes, stuck streaks, and brief session notes."""
 
-    def __init__(self, state_file: Optional[str] = None, max_history: int = 24, loop_hamming: int = 4):
+    def __init__(self, state_file: Optional[str] = None, max_history: int = 24, loop_hamming: int = 2):
         self.state_file = state_file
         self.max_history = max_history
         self.loop_hamming = loop_hamming

@@ -508,10 +508,10 @@ class XboxAgent:
             "state_us": int(kv["state_us"]) if kv.get("state_us", "").isdigit() else None,
             "http_ms": meta["http_ms"],
         }
-        if "s0" in kv:
-            out["slot0"] = _parse_slot_hex(kv["s0"])
-        if "s1" in kv:
-            out["slot1"] = _parse_slot_hex(kv["s1"])
+        for sidx in range(4):
+            key = f"s{sidx}"
+            if key in kv:
+                out[f"slot{sidx}"] = _parse_slot_hex(kv[key])
         return out
 
     def fps(self, dur_ms: int = 2000) -> dict:
@@ -900,6 +900,7 @@ class XboxAgent:
             try:
                 body, _, bridge_meta = self.bridge.act({
                     "addr": addr,
+                    "target": target,
                     "steps": steps,
                     "auto_neutral": True,
                     "verify_poll": verify_poll,
@@ -987,6 +988,7 @@ class XboxAgent:
                 body, _, pilot_meta = self.bridge.pilot({
                     "mode": "hold_until",
                     "addr": addr,
+                    "target": target,
                     "buttons": btn_list,
                     "max_ms": int(max_ms),
                     "min_ms": int(min_ms),
@@ -1062,6 +1064,7 @@ class XboxAgent:
         req = {
             "mode": "tap_until",
             "addr": addr,
+            "target": target,
             "buttons": btn_list,
             "max_taps": int(max_taps),
             "stop_on": list(stop_on),

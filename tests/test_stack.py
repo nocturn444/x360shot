@@ -177,9 +177,13 @@ class MockXboxServers:
                     ver = "v5" if self.v5_mode else "v4d"
                     conn.sendall(f"OK x360shot {ver}\n".encode())
                 elif toks[0] == "STATE":
-                    s0 = self.reports[0] + "01" + f"{self.pkt[0]:08x}" + "00000001"
-                    s1 = self.reports[1] + "00" + f"{self.pkt[1]:08x}" + "00000001"
-                    conn.sendall(f"OK v=4 fb=0x1e000000 res=1280x720 fid=1 dgen=1 s0={s0} s1={s1} state_us=12\n".encode())
+                    uis = getattr(self, "user_indices", [1, 0, 2, 3])
+                    sts = getattr(self, "slot_statuses", [1, 1, 0, 0])
+                    s_parts = []
+                    for i in range(4):
+                        si = self.reports[i] + f"{uis[i]:02x}" + f"{self.pkt[i]:08x}" + f"{sts[i]:08x}"
+                        s_parts.append(f"s{i}={si}")
+                    conn.sendall(f"OK v=4 fb=0x1e000000 res=1280x720 fid=1 dgen=1 {' '.join(s_parts)} state_us=12\n".encode())
                 elif toks[0] == "SETINPUT":
                     if not self.v5_mode:
                         conn.sendall(b"ERR UNKNOWN\n")
@@ -588,6 +592,69 @@ class TestEndToEndV6Stack(unittest.TestCase):
             srv5.shutdown()
             srv5.server_close()
             mock.close()
+
+    def test_dynamic_p1_slot2_resolution(self):
+        """When WI360 assigns P1 (user_index=0) to slot2, target='game' must resolve to slot2 and track pkt_delta."""
+        token = "test-secret-slot2"
+        mock = MockXboxServers(v5_mode=True)
+        mock.user_indices = [1, 2, 0, 3]
+        mock.slot_statuses = [1, 1, 1, 0]
+        mock.pkt = [10, 20, 300, 0]
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                xb = XboxAgent(BridgeClient(url, token=token), state_file=os.path.join(td, "state.json"))
+                try:
+                    st = xb.state()
+                    self.assertEqual(st["slot2"]["user_index"], 0)
+                    self.assertEqual(st["slot2"]["packet_number"], 300)
+                    out = os.path.join(td, "s2.png")
+                    r = xb.act("a", out, target="game", settle=False)
+                    self.assertTrue(r["used_v6_act"])
+                    self.assertGreater(r["pkt_delta"], 0)
+                    self.assertTrue(any(c.startswith("PRESS 2 ") for c in mock.xshot_cmds), mock.xshot_cmds)
+                finally:
+                    xb.bridge.close()
+        finally:
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
+
+    def test_tile_probe_exponential_backoff(self):
+        from unittest.mock import patch
+        import x360shot_client as xc
+        sc = xc.SmartShotClient(None, auto_min_reuse_pct=10.0, auto_probe_every=8, auto_max_probe_every=64)
+        sc._auto_mode = "full"
+        sc._full_since_probe = 8
+        low_meta = {"skip": 0, "ref": 0, "new": 920, "reset": False, "image": Image.new("RGB", (64, 64))}
+        hi_meta = {"skip": 600, "ref": 100, "new": 220, "reset": False, "image": Image.new("RGB", (64, 64))}
+        with patch.object(xc, "decode_x3s_stream", side_effect=lambda *a, **kw: dict(low_meta)):
+            for expected_next in (16, 32, 64, 64):
+                plan = sc.next_hd_cmd()
+                self.assertTrue(plan["probing"])
+                res = sc.decode_hd_payload(b"", plan, out_path=None, skip_if_unchanged=True, return_image=False)
+                self.assertEqual(res["auto_selected"], "tile_probe")
+                self.assertEqual(sc._probe_interval, expected_next)
+                self.assertEqual(sc._auto_mode, "full")
+                for _ in range(expected_next):
+                    p = sc.next_hd_cmd()
+                    if sc._full_since_probe < expected_next:
+                        self.assertFalse(p["probing"])
+                        self.assertEqual(p["chosen"], "full")
+                        sc._full_since_probe += 1
+        # Recovery resets interval to 8 and switches back to tile
+        with patch.object(xc, "decode_x3s_stream", side_effect=lambda *a, **kw: dict(hi_meta)):
+            plan = sc.next_hd_cmd()
+            self.assertTrue(plan["probing"])
+            sc.decode_hd_payload(b"", plan, out_path=None, skip_if_unchanged=True, return_image=False)
+            self.assertEqual(sc._auto_mode, "tile")
+            self.assertEqual(sc._probe_interval, 8)
+
+    def test_loop_hamming_default_rejects_4bit_drift(self):
+        from perception import SessionTracker
+        tr = SessionTracker()
+        self.assertEqual(tr.loop_hamming, 2)
 
 
 if __name__ == "__main__":

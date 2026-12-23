@@ -162,6 +162,81 @@ def parse_slot_pkt_from_state(state_reply, slot_idx):
         return None
 
 
+def _parse_slot_bytes(raw):
+    if len(raw) < 20:
+        return None
+    return {
+        "user_index": raw[11],
+        "packet_number": struct.unpack(">I", raw[12:16])[0],
+        "status": struct.unpack(">I", raw[16:20])[0],
+    }
+
+
+def parse_slots_from_state(state_reply):
+    """Parse all s0..s3 slot dicts present in a x360shot STATE reply."""
+    kv = parse_kv_line(state_reply)
+    slots = {}
+    for idx in range(4):
+        hx = kv.get(f"s{idx}")
+        if not hx or len(hx) < 40:
+            continue
+        try:
+            info = _parse_slot_bytes(bytes.fromhex(hx))
+            if info is not None:
+                slots[idx] = info
+        except Exception:
+            continue
+    return slots
+
+
+def _read_all_wi_slots_xbdm():
+    """Fallback for x360shot v4d (which only exposes s0/s1 in STATE): read 80 bytes for slots 0..3."""
+    res = xbdm_cmd(f"getmem addr=0x{SLOT0_ADDR:08x} length=80")
+    if not res.get("status", "").startswith("202-"):
+        return {}
+    hx = "".join(line.strip() for line in res.get("lines", []))
+    try:
+        raw = bytes.fromhex(hx)
+    except ValueError:
+        return {}
+    slots = {}
+    for idx in range(4):
+        info = _parse_slot_bytes(raw[idx * 20:(idx + 1) * 20])
+        if info is not None:
+            slots[idx] = info
+    return slots
+
+
+def resolve_dynamic_target_addr(target, state_reply=None, fallback_addr=None):
+    """Resolve logical target ('game'/'p1' -> ui=0, 'aurora'/'dash' -> ui=1) by scanning active slots."""
+    t = str(target).strip().lower()
+    if t in ("game", "p1"):
+        want_ui = 0
+        default_addr = fallback_addr or f"0x{SLOT1_ADDR:08x}"
+    elif t in ("aurora", "dash", "dashboard"):
+        want_ui = 1
+        default_addr = fallback_addr or f"0x{SLOT0_ADDR:08x}"
+    else:
+        return resolve_target_addr(fallback_addr or target), None
+
+    slots = parse_slots_from_state(state_reply) if state_reply else {}
+    for idx, info in sorted(slots.items()):
+        if info["status"] == 1 and info["user_index"] == want_ui:
+            return f"0x{SLOT_ADDR_LIST[idx]:08x}", info["packet_number"]
+
+    # If STATE didn't expose s2/s3 (v4d) and we saw active slots without want_ui, inspect slots 0..3 via xbdm
+    if len(slots) < 4 and any(info["status"] == 1 for info in slots.values()):
+        all_slots = _read_all_wi_slots_xbdm()
+        for idx, info in sorted(all_slots.items()):
+            if info["status"] == 1 and info["user_index"] == want_ui:
+                return f"0x{SLOT_ADDR_LIST[idx]:08x}", info["packet_number"]
+        slots = all_slots or slots
+
+    fb_idx = addr_to_slot_index(default_addr)
+    fb_pkt = slots[fb_idx]["packet_number"] if fb_idx in slots else None
+    return default_addr, fb_pkt
+
+
 class XShotPool:
     """Persistent, auto-reconnecting TCP client for x360shot :731 with idle release."""
 
@@ -955,9 +1030,8 @@ def handle_act(req):
       optional STATE(before) -> steps (PRESS_SYNC or /seq) -> optional LAN settle -> STATE(after) -> X3S1 shot.
     """
     t0 = time.monotonic()
-    target = req.get("addr", req.get("target", "game"))
-    addr = resolve_target_addr(target)
-    slot_idx = addr_to_slot_index(addr)
+    raw_target = req.get("target")
+    fallback_addr = req.get("addr")
     steps = req.get("steps") or []
     verify_poll = bool(req.get("verify_poll", True))
     use_press_sync = bool(req.get("use_press_sync", True))
@@ -974,12 +1048,24 @@ def handle_act(req):
         if not shot_cmd.startswith("SHOT ") or "\r" in shot_cmd or "\n" in shot_cmd:
             raise ValueError(f"invalid shot_cmd: {shot_cmd!r}")
 
-    pkt_before = None
-    if verify_poll and steps and slot_idx is not None:
+    is_logical_target = str(raw_target or "").strip().lower() in ("game", "p1", "aurora", "dash", "dashboard")
+    state_before = None
+    if steps and (verify_poll or is_logical_target):
         try:
-            pkt_before = parse_slot_pkt_from_state(xshot_text("STATE"), slot_idx)
+            state_before = xshot_text("STATE")
         except Exception:
-            pkt_before = None
+            state_before = None
+
+    if is_logical_target:
+        addr, pkt_before = resolve_dynamic_target_addr(raw_target, state_reply=state_before, fallback_addr=fallback_addr)
+    else:
+        addr = resolve_target_addr(fallback_addr or raw_target or "game")
+        slot_idx_tmp = addr_to_slot_index(addr)
+        pkt_before = parse_slot_pkt_from_state(state_before, slot_idx_tmp) if (state_before and slot_idx_tmp is not None) else None
+    slot_idx = addr_to_slot_index(addr)
+
+    if not verify_poll:
+        pkt_before = None
 
     seq_res = None
     if steps:
@@ -1041,8 +1127,23 @@ def handle_pilot(req):
     """
     t0 = time.monotonic()
     mode = str(req.get("mode", "hold_until")).strip().lower()
-    target = req.get("addr", req.get("target", "game"))
-    addr = resolve_target_addr(target)
+    raw_target = req.get("target")
+    fallback_addr = req.get("addr")
+    is_logical_target = str(raw_target or "").strip().lower() in ("game", "p1", "aurora", "dash", "dashboard")
+
+    state_before = None
+    if mode != "wait_settled":
+        try:
+            state_before = xshot_text("STATE")
+        except Exception:
+            state_before = None
+
+    if is_logical_target:
+        addr, pkt_before = resolve_dynamic_target_addr(raw_target, state_reply=state_before, fallback_addr=fallback_addr)
+    else:
+        addr = resolve_target_addr(fallback_addr or raw_target or "game")
+        slot_idx_tmp = addr_to_slot_index(addr)
+        pkt_before = parse_slot_pkt_from_state(state_before, slot_idx_tmp) if (state_before and slot_idx_tmp is not None) else None
     slot_idx = addr_to_slot_index(addr)
     if not ALLOW_ANY_SETMEM and int(addr, 16) not in WI_SLOT_ADDRS:
         raise ForbiddenError(f"addr {addr} restricted to WirelessInput360 slots")
@@ -1057,13 +1158,6 @@ def handle_pilot(req):
     black_luma = max(0, min(60, int(req.get("black_luma", 12))))
     settle = bool(req.get("settle", True))
     settle_max_ms = max(0, min(5000, int(req.get("settle_max_ms", 1200))))
-
-    pkt_before = None
-    if slot_idx is not None:
-        try:
-            pkt_before = parse_slot_pkt_from_state(xshot_text("STATE"), slot_idx)
-        except Exception:
-            pkt_before = None
 
     trace = []
     stop_reason = "timeout"

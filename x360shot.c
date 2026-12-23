@@ -1399,15 +1399,13 @@ static bool handle_state(int32_t sock)
 	sb_str(&sb, " res="); sb_u32(&sb, d1_x); sb_str(&sb, "x"); sb_u32(&sb, d1_y);
 	sb_str(&sb, " fid="); sb_u32(&sb, g_last_frame_id);
 	sb_str(&sb, " dgen="); sb_u32(&sb, g_dict_gen);
-	if (MmIsAddressValid((const void *)(uintptr_t)WI_SLOT0_ADDR)) {
-		const uint8_t *s0 = (const uint8_t *)(uintptr_t)WI_SLOT0_ADDR;
-		sb_str(&sb, " s0=");
-		for (uint32_t i = 0; i < 20u; i++) sb_hex_byte(&sb, s0[i]);
-	}
-	if (MmIsAddressValid((const void *)(uintptr_t)WI_SLOT1_ADDR)) {
-		const uint8_t *s1 = (const uint8_t *)(uintptr_t)WI_SLOT1_ADDR;
-		sb_str(&sb, " s1=");
-		for (uint32_t i = 0; i < 20u; i++) sb_hex_byte(&sb, s1[i]);
+	for (uint32_t slot = 0; slot < WI_MAX_SLOTS; slot++) {
+		uint32_t sa = WI_SLOT0_ADDR + slot * WI_SLOT_STRIDE;
+		if (MmIsAddressValid((const void *)(uintptr_t)sa)) {
+			const uint8_t *sp = (const uint8_t *)(uintptr_t)sa;
+			sb_str(&sb, " s"); sb_u32(&sb, slot); sb_str(&sb, "=");
+			for (uint32_t i = 0; i < 20u; i++) sb_hex_byte(&sb, sp[i]);
+		}
 	}
 	uint32_t dt_us = (read_tb_low() - t0) / TICKS_PER_US;
 	sb_str(&sb, " state_us="); sb_u32(&sb, dt_us);
