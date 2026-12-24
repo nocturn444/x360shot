@@ -698,11 +698,11 @@ class TestEndToEndV6Stack(unittest.TestCase):
                 with open(tf, "w") as f:
                     f.write(token)
 
-                # Call 1: CLI look auto-spawns warm daemon
+                # Call 1: CLI look auto-spawns warm daemon (--json after subcommand works too)
                 out1 = os.path.join(td, "c1.png")
                 cp1 = subprocess.run(
                     [sys.executable, os.path.join(REPO, "xbox_agent.py"),
-                     "--url-file", uf, "--token-file", tf, "look", out1],
+                     "--url-file", uf, "--token-file", tf, "look", out1, "--json"],
                     capture_output=True, text=True, check=True,
                 )
                 d1 = json.loads(cp1.stdout)
@@ -716,7 +716,7 @@ class TestEndToEndV6Stack(unittest.TestCase):
                 zout = os.path.join(td, "z.png")
                 cp2 = subprocess.run(
                     [sys.executable, os.path.join(REPO, "xbox_agent.py"),
-                     "--url-file", uf, "--token-file", tf, "zoom", zout, "C2:E3"],
+                     "--json", "--url-file", uf, "--token-file", tf, "zoom", zout, "C2:E3"],
                     capture_output=True, text=True, check=True,
                 )
                 d2 = json.loads(cp2.stdout)
@@ -727,7 +727,7 @@ class TestEndToEndV6Stack(unittest.TestCase):
                 self.assertEqual(p1["pid"], p2["pid"])
                 self.assertEqual(p2["calls"], 2)
 
-                # Call 3: AF_UNIX path >108 bytes hashes transparently to /tmp
+                # Call 3: AF_UNIX path >108 bytes hashes transparently to /tmp (and default output is compact 1-line)
                 nested = os.path.join(td, "a" * 45, "b" * 45, "c" * 45)
                 os.makedirs(nested, exist_ok=True)
                 long_sock = os.path.join(nested, "xbox_daemon_long_path.sock")
@@ -738,7 +738,9 @@ class TestEndToEndV6Stack(unittest.TestCase):
                      "--url-file", uf, "--token-file", tf, "--sock", long_sock, "look", out3],
                     capture_output=True, text=True, check=True,
                 )
-                self.assertEqual(json.loads(cp3.stdout)["turn"], 2)
+                self.assertTrue(cp3.stdout.strip().startswith("T02 |"), cp3.stdout)
+                self.assertIn(f"img={out3}", cp3.stdout)
+                self.assertNotIn("{", cp3.stdout)
                 p3 = send_rpc(long_sock, {"op": "ping"})
                 self.assertTrue(p3["ok"])
                 self.assertNotEqual(p3["pid"], p1["pid"])
@@ -749,7 +751,7 @@ class TestEndToEndV6Stack(unittest.TestCase):
                 fc_out = os.path.join(td, "fc_cli.png")
                 cp4 = subprocess.run(
                     [sys.executable, os.path.join(REPO, "xbox_agent.py"),
-                     "--url-file", uf, "--token-file", tf, "focus_click", "C1", fc_out,
+                     "--json", "--url-file", uf, "--token-file", tf, "focus_click", "C1", fc_out,
                      "--target", "aurora", "--axes", "x", "--hold-ms", "40", "--wait-ms", "40"],
                     capture_output=True, text=True, check=True,
                 )
@@ -766,7 +768,7 @@ class TestEndToEndV6Stack(unittest.TestCase):
                 gt_out = os.path.join(td, "gt_cli.png")
                 cp5 = subprocess.run(
                     [sys.executable, os.path.join(REPO, "xbox_agent.py"),
-                     "--url-file", uf, "--token-file", tf, "goto", "400,360", gt_out,
+                     "--json", "--url-file", uf, "--token-file", tf, "goto", "400,360", gt_out,
                      "--target", "game", "--poll-ms", "40", "--max-ms", "3000"],
                     capture_output=True, text=True, check=True,
                 )
@@ -778,7 +780,7 @@ class TestEndToEndV6Stack(unittest.TestCase):
                 # Call 6: CLI handoff reuses primary warm daemon
                 cp6 = subprocess.run(
                     [sys.executable, os.path.join(REPO, "xbox_agent.py"),
-                     "--url-file", uf, "--token-file", tf, "handoff", "--goal", "open chest"],
+                     "--json", "--url-file", uf, "--token-file", tf, "handoff", "--goal", "open chest"],
                     capture_output=True, text=True, check=True,
                 )
                 d6 = json.loads(cp6.stdout)
@@ -1424,6 +1426,73 @@ class TestEndToEndV6Stack(unittest.TestCase):
             )
             mock._handle_xshot = orig_xshot
             mock._handle_xbdm = orig_xbdm
+        finally:
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
+
+    def test_passive_look_skips_loop_alert(self):
+        tr = SessionTracker()
+        img_a = Image.new("RGB", (64, 36), (30, 60, 120))
+        img_b = Image.new("RGB", (64, 36), (200, 40, 40))
+        from PIL import ImageDraw
+        ImageDraw.Draw(img_a).rectangle([5, 5, 25, 25], fill=(240, 220, 40))
+        ImageDraw.Draw(img_b).rectangle([35, 10, 58, 32], fill=(40, 240, 180))
+        self.assertIsNone(tr.record("look", img_a, None, is_action=False)["loop_turn"])
+        self.assertIsNone(tr.record("look", img_a, img_a, is_action=False)["loop_turn"])
+        self.assertIsNone(tr.record("look", img_a, img_a, is_action=False)["loop_turn"])
+        self.assertIsNone(tr.record("act(right)", img_b, img_a, is_action=True)["loop_turn"])
+        # Active input returning to T01 still fires loop_turn
+        res_loop = tr.record("act(left)", img_a, img_b, is_action=True)
+        self.assertEqual(res_loop["loop_turn"], 3)
+
+    def test_ensure_daemon_replaces_tokenless_daemon(self):
+        from xbox_daemon import ensure_daemon
+        sock_path = None
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                uf = os.path.join(td, "xbox_bridge_url")
+                tf = os.path.join(td, "xbox_session_token")
+                sock_path = os.path.join(td, "mismatch.sock")
+                with open(uf, "w") as f:
+                    f.write("http://127.0.0.1:9")
+                with open(tf, "w") as f:
+                    f.write("real-token")
+
+                ensure_daemon(sock_path, url_file=uf, token_file=None)
+                p_bad = send_rpc(sock_path, {"op": "ping"})
+                self.assertFalse(p_bad["has_token"])
+
+                ensure_daemon(sock_path, url_file=uf, token_file=tf)
+                p_good = send_rpc(sock_path, {"op": "ping"})
+                self.assertTrue(p_good["has_token"])
+                self.assertEqual(p_good["token_file"], os.path.abspath(tf))
+                self.assertNotEqual(p_bad["pid"], p_good["pid"])
+        finally:
+            if sock_path:
+                try:
+                    send_rpc(sock_path, {"op": "stop"}, timeout=2.0)
+                except Exception:
+                    pass
+
+    def test_launch_with_screenshot_waits_and_captures(self):
+        token = "test-secret-launch"
+        mock = MockXboxServers(v5_mode=True)
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                xb = XboxAgent(BridgeClient(url, token=token), state_file=os.path.join(td, "launch.json"))
+                try:
+                    mock.probe_seq = [(0, 90, "h0", 0, 0), (5, 90, "h0", 0, 0)]
+                    out_p = os.path.join(td, "first_frame.png")
+                    res = xb.launch("USB0:\\rooms_demo\\default.xex", out_path=out_p, wait_ms=1000)
+                    self.assertTrue(any(c.startswith('magicboot title="\\Device\\Mass0\\rooms_demo\\default.xex"') for c in mock.xbdm_cmds))
+                    self.assertEqual(res["vlm_path"], os.path.abspath(out_p))
+                    self.assertTrue(os.path.isfile(out_p))
+                    self.assertIn("launch_status", res)
+                finally:
+                    xb.bridge.close()
         finally:
             mod.XSHOT.close()
             srv.shutdown()

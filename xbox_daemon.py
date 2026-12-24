@@ -89,14 +89,28 @@ def ensure_daemon(
     idle_timeout: int = 1800,
     startup_timeout: float = 4.0,
 ) -> bool:
-    """Ensure xbox_daemon is running on sock_path; spawn detached if needed."""
+    """Ensure xbox_daemon is running on sock_path with matching credentials; spawn detached if needed."""
     sock_path = normalize_sock_path(sock_path)
+    want_uf = os.path.abspath(url_file) if url_file else None
+    want_tf = os.path.abspath(token_file) if token_file else None
     if os.path.exists(sock_path):
         try:
             rep = send_rpc(sock_path, {"op": "ping"}, timeout=1.5)
             if rep.get("ok"):
-                return True
+                uf_ok = (want_uf is None) or (rep.get("url_file") == want_uf)
+                tf_ok = (want_tf is None) or (bool(rep.get("has_token")) and rep.get("token_file") == want_tf)
+                if uf_ok and tf_ok:
+                    return True
+                try:
+                    send_rpc(sock_path, {"op": "stop"}, timeout=1.5)
+                except Exception:
+                    pass
+                deadline_stop = time.monotonic() + 1.5
+                while os.path.exists(sock_path) and time.monotonic() < deadline_stop:
+                    time.sleep(0.05)
         except Exception:
+            pass
+        if os.path.exists(sock_path):
             try:
                 os.unlink(sock_path)
             except OSError:
@@ -208,6 +222,9 @@ class DaemonState:
                     "warm": self._agent is not None,
                     "cache_fid": self._agent.shots.cache.frame_id if self._agent else 0,
                     "has_hd_img": bool(self._agent and self._agent.shots.last_hd_img is not None),
+                    "has_token": bool(self.token_file or os.environ.get("XBOX_SESSION_TOKEN")),
+                    "url_file": os.path.abspath(self.url_file) if self.url_file else None,
+                    "token_file": os.path.abspath(self.token_file) if self.token_file else None,
                 }
             if op == "stop":
                 return {"ok": True, "stopping": True}
@@ -230,7 +247,14 @@ class DaemonState:
             elif op == "ls":
                 data = {"path": args.get("path", "USB0:\\"), "lines": xb.ls(args.get("path", "USB0:\\"))}
             elif op == "launch":
-                data = xb.launch(args["xex_path"], directory=args.get("directory"))
+                data = xb.launch(
+                    args["xex_path"],
+                    directory=args.get("directory"),
+                    out_path=args.get("out"),
+                    wait_ms=int(args.get("wait_ms", 15000)),
+                    grid=bool(args.get("grid", True)),
+                    max_w=int(args.get("max_w", 768)),
+                )
             elif op == "nav":
                 data = xb.nav(args["out"])
             elif op == "std":

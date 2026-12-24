@@ -391,10 +391,10 @@ class SessionTracker:
         if is_action:
             self.consecutive_stuck = (self.consecutive_stuck + 1) if stuck else 0
 
-        # Detect loop: matches an earlier frame (at least 2 turns ago) within loop_hamming bits
+        # Detect loop: only flag on active inputs (passive look/wait_settled on static or animated screens is not a loop)
         loop_turn = None
         loop_hamming = None
-        if len(self.history) >= 2:
+        if is_action and len(self.history) >= 2:
             # Check history[:-1] (exclude immediate previous frame, which is handled by 'stuck')
             for entry in reversed(self.history[:-1]):
                 prev_h = entry.get("dhash")

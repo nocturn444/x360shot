@@ -552,11 +552,21 @@ class XboxAgent:
     def ls(self, path: str = "USB0:\\") -> list:
         return self.bridge.ls(path)
 
-    def launch(self, xex_path: str, directory: Optional[str] = None) -> dict:
+    def launch(
+        self,
+        xex_path: str,
+        directory: Optional[str] = None,
+        *,
+        out_path: Optional[str] = None,
+        wait_ms: int = 15000,
+        grid: bool = True,
+        max_w: int = 768,
+    ) -> dict:
         """Hot-launch an .xex via xbdm magicboot (does NOT cold reboot).
 
         Always passes directory="..." (derived from xex_path when omitted) so games
         that load shaders/assets from game:\\ mount their own folder instead of the drive root.
+        When out_path is provided, waits for the new title to settle and captures the first frame.
         """
         p = xex_path.strip().replace("/", "\\")
         if p.upper().startswith("USB0:\\"):
@@ -569,7 +579,21 @@ class XboxAgent:
         self._slot_poll_ok.clear()
         self._clear_frame_cache()
         self._prev_hd_img = None
-        return res
+        if not out_path:
+            return res
+        # Give the old title time to exit before polling so we don't capture the previous frame.
+        time.sleep(min(2.0, max(0.0, wait_ms / 1000.0 * 0.25)))
+        ws = self.wait_settled(
+            out_path,
+            max_ms=max(1000, int(wait_ms)),
+            poll_ms=200,
+            stable_polls=1,
+            grid=grid,
+            max_w=max_w,
+        )
+        ws["launch_status"] = res.get("status", "")
+        ws["launched"] = p
+        return ws
 
     # --- Screenshot helpers ---
 
@@ -1489,6 +1513,66 @@ def _parse_color_rgb(spec: Optional[str]) -> Optional[list[int]]:
     return vals
 
 
+def _format_compact(cmd: str, data) -> str:
+    """Format CLI output in 1-2 crisp lines so LLM agents avoid parsing large JSON payloads."""
+    if not isinstance(data, dict):
+        return str(data)
+    if cmd == "handoff" and data.get("handoff_text"):
+        return str(data["handoff_text"])
+    if cmd in ("look", "act", "walk", "tap_until", "wait_settled", "focus_click", "goto") or (
+        cmd == "launch" and data.get("vlm_path")
+    ):
+        parts = [f"T{int(data.get('turn', 0)):02d}", str(data.get("status_tag", "OK"))]
+        if data.get("stop_reason"):
+            parts.append(f"stop={data['stop_reason']}")
+        if data.get("pkt_delta") is not None:
+            parts.append(f"pkt+{data['pkt_delta']}")
+        if data.get("pct_changed") is not None:
+            parts.append(f"diff={data['pct_changed']}%")
+        if data.get("luma") is not None:
+            parts.append(f"luma={data['luma']}")
+        ms = data.get("total_ms") or data.get("elapsed_ms")
+        if ms is not None:
+            parts.append(f"{ms}ms")
+        if data.get("vlm_path"):
+            parts.append(f"img={data['vlm_path']}")
+        line = " | ".join(parts)
+        if data.get("advice"):
+            return f"{line}\nHINT: {data['advice']}"
+        return line
+    if cmd == "zoom":
+        sz = data.get("out_size")
+        sz_s = f"{sz[0]}x{sz[1]}" if isinstance(sz, list) and len(sz) == 2 else str(sz)
+        mode_s = f"remote={data.get('net_ms', 0)}ms" if data.get("remote_upgrade") else "local=0ms"
+        return f"OK zoom | {sz_s} | {mode_s} | img={data.get('out_path', data.get('path', ''))}"
+    if cmd == "launch":
+        return f"OK launch | {data.get('status', '')}"
+    if cmd == "ensure":
+        return f"OK ensure | {data.get('ping', '')}"
+    if cmd == "title":
+        return f"OK title | {data.get('running', '')}"
+    if cmd == "temps":
+        return "OK temps | " + " ".join(f"{k}={v}C" for k, v in data.items())
+    if cmd == "fps":
+        return f"OK fps | {data.get('fps')} fps | flips={data.get('flips')} | p1_dpkt={data.get('p1_dpkt')}"
+    if cmd == "health":
+        return (
+            f"OK health | v{data.get('version')} | paired={data.get('paired')} | "
+            f"wi={data.get('wi_base')} | restricted={data.get('setmem_restricted')}"
+        )
+    if cmd == "state":
+        slots = [
+            f"s{i}:ui={data[f'slot{i}'].get('user_index')},pkt={data[f'slot{i}'].get('packet_number')}"
+            for i in range(4)
+            if isinstance(data.get(f"slot{i}"), dict) and data[f"slot{i}"].get("status") == 1
+        ]
+        return f"OK state | {data.get('res')} | {' '.join(slots) or 'no_active_slots'} | {data.get('state_us')}us"
+    if cmd == "ls":
+        lines = data.get("lines") or []
+        return f"OK ls | {data.get('path', '')} ({len(lines)} entries)\n" + "\n".join(str(x) for x in lines)
+    return json.dumps(data, separators=(",", ":"))
+
+
 def _build_daemon_rpc_args(args) -> dict:
     cmd = args.cmd
     if cmd in ("health", "ensure", "state", "temps", "title", "history", "reset_session"):
@@ -1500,7 +1584,13 @@ def _build_daemon_rpc_args(args) -> dict:
     if cmd == "ls":
         return {"path": args.path}
     if cmd == "launch":
-        return {"xex_path": args.xex_path}
+        return {
+            "xex_path": args.xex_path,
+            "out": os.path.abspath(args.out) if args.out else None,
+            "wait_ms": args.wait_ms,
+            "grid": not args.no_grid,
+            "max_w": args.max_w,
+        }
     if cmd in ("nav", "std"):
         return {"out": os.path.abspath(args.out)}
     if cmd in ("hd", "lossless"):
@@ -1630,6 +1720,15 @@ def _build_daemon_rpc_args(args) -> dict:
 
 
 def _main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    json_out = False
+    cleaned_argv = []
+    for tok in raw_argv:
+        if tok == "--json":
+            json_out = True
+        else:
+            cleaned_argv.append(tok)
+
     p = argparse.ArgumentParser(description="Xbox 360 agent CLI (Termux bridge v4/v5/v6 + x360shot v4d/v5 + warm daemon)")
     p.add_argument("--url", default=None)
     p.add_argument("--token-file", default=None)
@@ -1637,6 +1736,7 @@ def _main(argv=None):
     p.add_argument("--state-file", default=None)
     p.add_argument("--sock", default=None, help="Unix socket path for warm xbox_daemon (auto-derived from --url-file)")
     p.add_argument("--no-daemon", action="store_true", help="Disable auto-daemon and run one-shot in current process")
+    p.add_argument("--json", action="store_true", help="Emit full JSON instead of compact 1-line summary (valid anywhere)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("health")
@@ -1651,7 +1751,12 @@ def _main(argv=None):
     pnote = sub.add_parser("note"); pnote.add_argument("text")
     pfps = sub.add_parser("fps"); pfps.add_argument("ms", type=int, nargs="?", default=2000)
     pls = sub.add_parser("ls"); pls.add_argument("path", nargs="?", default="USB0:\\")
-    pla = sub.add_parser("launch"); pla.add_argument("xex_path")
+    pla = sub.add_parser("launch", help="Hot-launch .xex (optionally wait until settled and save first PNG)")
+    pla.add_argument("xex_path")
+    pla.add_argument("out", nargs="?", default=None)
+    pla.add_argument("--wait-ms", type=int, default=15000)
+    pla.add_argument("--no-grid", action="store_true")
+    pla.add_argument("--max-w", type=int, default=768)
 
     # Fast Layer 1 + Layer 2 commands
     plook = sub.add_parser("look", help="Capture warm HD frame -> annotated 768x460 VLM PNG")
@@ -1770,7 +1875,13 @@ def _main(argv=None):
     ppc.add_argument("--no-reuse", action="store_true")
     ppc.add_argument("--verify-poll", default="auto", choices=("auto", "always", "never"))
 
-    args = p.parse_args(argv)
+    args = p.parse_args(cleaned_argv)
+
+    def _emit(res):
+        if json_out:
+            print(json.dumps(res, indent=2))
+        else:
+            print(_format_compact(args.cmd, res))
 
     # Prefer warm local daemon when a socket path is configured or derivable from --url-file
     sock_path = _resolve_daemon_sock(args)
@@ -1785,7 +1896,7 @@ def _main(argv=None):
         rpc_resp = send_rpc(sock_path, {"op": args.cmd, "args": _build_daemon_rpc_args(args)})
         if not rpc_resp.get("ok"):
             raise RuntimeError(rpc_resp.get("error", "xbox_daemon error"))
-        print(json.dumps(rpc_resp["result"], indent=2))
+        _emit(rpc_resp["result"])
         return
 
     xb = XboxAgent.from_env_or_files(
@@ -1799,7 +1910,11 @@ def _main(argv=None):
         elif args.cmd == "title": out = {"running": xb.running_title()}
         elif args.cmd == "fps": out = xb.fps(args.ms)
         elif args.cmd == "ls": out = {"path": args.path, "lines": xb.ls(args.path)}
-        elif args.cmd == "launch": out = xb.launch(args.xex_path)
+        elif args.cmd == "launch":
+            out = xb.launch(
+                args.xex_path, out_path=args.out, wait_ms=args.wait_ms,
+                grid=(not args.no_grid), max_w=args.max_w,
+            )
         elif args.cmd == "history": out = xb.history()
         elif args.cmd == "handoff": out = xb.handoff(goal=args.goal)
         elif args.cmd == "note": out = xb.add_note(args.text)
@@ -1866,7 +1981,7 @@ def _main(argv=None):
             )
         else:
             raise ValueError(args.cmd)
-        print(json.dumps(out, indent=2))
+        _emit(out)
     finally:
         xb.bridge.close()
 
