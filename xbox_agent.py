@@ -34,7 +34,14 @@ from typing import Optional
 
 from PIL import Image, ImageChops
 
-from perception import SessionTracker, crop_local_image, render_vlm_image
+from perception import (
+    SessionTracker,
+    _atomic_save_png,
+    crop_local_image,
+    parse_grid_crop,
+    parse_target_point,
+    render_vlm_image,
+)
 from x360shot_client import SmartShotClient
 
 # Verified from WirelessInput360/XboxPlugin/WirelessInput360/main.cpp
@@ -767,6 +774,7 @@ class XboxAgent:
         grid: bool = True,
         max_w: int = 768,
         raw_path: Optional[str] = None,
+        target_marker: Optional[tuple[int, int]] = None,
     ) -> dict:
         if raw_path:
             os.makedirs(os.path.dirname(os.path.abspath(raw_path)) or ".", exist_ok=True)
@@ -793,6 +801,7 @@ class XboxAgent:
             pkt_delta=pkt_delta,
             grid=grid,
             max_w=max_w,
+            target_marker=target_marker,
         )
         out = {
             "turn": perc["turn"],
@@ -831,7 +840,7 @@ class XboxAgent:
         shot_meta = None
         bridge_meta = None
         if settle and self._supports_v6_act is not False:
-            plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1)
+            plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1, fast_full=True)
             try:
                 body, _, bridge_meta = self.bridge.act({
                     "steps": [],
@@ -846,7 +855,10 @@ class XboxAgent:
                 self._supports_v6_act = False
 
         if shot_meta is None:
-            shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
+            shot_meta = self.shots._adaptive_shot(
+                "rgb565", None, mode=mode, codec="rle", accel=1,
+                skip_if_unchanged=True, return_image=True, fast_full=True,
+            )
 
         hd_img = shot_meta.get("image") or self.shots.last_hd_img
         if hd_img is None:
@@ -889,7 +901,7 @@ class XboxAgent:
         addr = resolve_target_addr(target)
         steps = parse_macro_steps(macro, target=target, hold_ms=hold_ms, wait_ms=wait_ms)
         label = macro if isinstance(macro, str) else f"seq({len(steps)})"
-        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1)
+        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1, fast_full=True)
 
         shot_meta = None
         bridge_meta = None
@@ -921,7 +933,10 @@ class XboxAgent:
         if not used_v6:
             # Automatic fallback for bridge v4/v5
             self.bridge.seq(steps, addr=addr, auto_neutral=True)
-            shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
+            shot_meta = self.shots._adaptive_shot(
+                "rgb565", None, mode=mode, codec="rle", accel=1,
+                skip_if_unchanged=True, return_image=True, fast_full=True,
+            )
 
         hd_img = shot_meta.get("image") or self.shots.last_hd_img
         if hd_img is None:
@@ -976,7 +991,7 @@ class XboxAgent:
             if b not in VALID_BUTTONS:
                 raise ValueError(f"Unknown button {b!r}")
         label = f"walk({'+'.join(btn_list)})"
-        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1)
+        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1, fast_full=True)
 
         pilot_meta = None
         shot_meta = None
@@ -1011,7 +1026,10 @@ class XboxAgent:
             fb_ms = min(int(max_ms), 900)
             self.bridge.seq([{"buttons": btn_list, "hold_ms": fb_ms, "wait_ms": 200}], addr=addr, auto_neutral=True)
             stop_reason = "fallback_timed"
-            shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
+            shot_meta = self.shots._adaptive_shot(
+                "rgb565", None, mode=mode, codec="rle", accel=1,
+                skip_if_unchanged=True, return_image=True, fast_full=True,
+            )
 
         hd_img = shot_meta.get("image") or self.shots.last_hd_img
         if hd_img is None:
@@ -1059,7 +1077,7 @@ class XboxAgent:
             if b not in VALID_BUTTONS:
                 raise ValueError(f"Unknown button {b!r}")
         label = f"tap_until({'+'.join(btn_list)}x{max_taps})"
-        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1)
+        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1, fast_full=True)
 
         req = {
             "mode": "tap_until",
@@ -1097,7 +1115,10 @@ class XboxAgent:
             steps = [{"buttons": btn_list, "hold_ms": h_ms, "wait_ms": w_ms}] * int(max_taps)
             self.bridge.seq(steps, addr=addr, auto_neutral=True)
             stop_reason = "fallback_seq"
-            shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
+            shot_meta = self.shots._adaptive_shot(
+                "rgb565", None, mode=mode, codec="rle", accel=1,
+                skip_if_unchanged=True, return_image=True, fast_full=True,
+            )
 
         hd_img = shot_meta.get("image") or self.shots.last_hd_img
         if hd_img is None:
@@ -1134,7 +1155,7 @@ class XboxAgent:
     ) -> dict:
         """Layer 2 LAN pilot (wait_settled): wait in LAN for fades/loading to finish, then return clean VLM PNG."""
         t0 = time.monotonic()
-        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1)
+        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1, fast_full=True)
         pilot_meta = None
         shot_meta = None
         stop_reason = None
@@ -1157,7 +1178,10 @@ class XboxAgent:
         if shot_meta is None:
             time.sleep(min(max_ms, 1000) / 1000.0)
             stop_reason = "fallback_sleep"
-            shot_meta = self.shots._adaptive_shot("rgb565", None, mode=mode, codec="rle", accel=1, skip_if_unchanged=True, return_image=True)
+            shot_meta = self.shots._adaptive_shot(
+                "rgb565", None, mode=mode, codec="rle", accel=1,
+                skip_if_unchanged=True, return_image=True, fast_full=True,
+            )
 
         hd_img = shot_meta.get("image") or self.shots.last_hd_img
         if hd_img is None:
@@ -1180,8 +1204,206 @@ class XboxAgent:
             max_w=max_w,
         )
 
-    def crop_local(self, out_path: str, spec: str, scale: int = 1) -> dict:
-        """Zero-network 1:1 crop from the cached 1280x720 HD frame in RAM (by cell 'C2:E3' or 'x,y,w,h')."""
+    def focus_click(
+        self,
+        spec: str,
+        out_path: str,
+        *,
+        target: str = "game",
+        confirm: str = "a",
+        axes: str = "both",
+        max_steps: int = 12,
+        hold_ms: Optional[int] = None,
+        wait_ms: Optional[int] = None,
+        screen_change_pct: float = 40.0,
+        settle: bool = True,
+        grid: bool = True,
+        max_w: int = 768,
+        mode: str = "auto",
+    ) -> dict:
+        """Layer 2 LAN pilot (focus_click): steer UI focus toward spec ('D2', 'C2:E3', or 'x,y') and confirm."""
+        t0 = time.monotonic()
+        pt = parse_target_point(spec, 1280, 720)
+        addr = resolve_target_addr(target)
+        label = f"focus_click({spec})"
+        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1, fast_full=True)
+
+        req = {
+            "mode": "focus_click",
+            "addr": addr,
+            "target": target,
+            "target_x": pt["x"],
+            "target_y": pt["y"],
+            "target_rect": pt["rect"],
+            "confirm": confirm,
+            "axes": axes,
+            "max_steps": int(max_steps),
+            "screen_change_pct": float(screen_change_pct),
+            "settle": bool(settle),
+            "shot_cmd": plan["cmd"],
+        }
+        if hold_ms is not None:
+            req["hold_ms"] = int(hold_ms)
+        if wait_ms is not None:
+            req["wait_ms"] = int(wait_ms)
+
+        pilot_meta = None
+        shot_meta = None
+        stop_reason = None
+        pkt_delta = None
+
+        if self._supports_v6_pilot is not False:
+            try:
+                self._clear_frame_cache()
+                body, _, pilot_meta = self.bridge.pilot(req)
+                self._supports_v6_pilot = True
+                stop_reason = pilot_meta.get("stop_reason")
+                pkt_delta = pilot_meta.get("pkt_delta")
+                if body is None:
+                    raise RuntimeError("Bridge /pilot returned no screenshot payload")
+                shot_meta = self.shots.decode_hd_payload(body, plan, out_path=None, skip_if_unchanged=True, return_image=True)
+            except EndpointUnsupportedError:
+                self._supports_v6_pilot = False
+
+        if shot_meta is None:
+            stop_reason = "unsupported_bridge"
+            shot_meta = self.shots._adaptive_shot(
+                "rgb565", None, mode=mode, codec="rle", accel=1,
+                skip_if_unchanged=True, return_image=True, fast_full=True,
+            )
+
+        hd_img = shot_meta.get("image") or self.shots.last_hd_img
+        if hd_img is None:
+            raise RuntimeError("No HD image decoded after focus_click()")
+        self._clear_frame_cache()
+        total_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return self._finalize_vlm_turn(
+            action_label=label,
+            hd_img=hd_img,
+            out_path=out_path,
+            shot_meta=shot_meta,
+            extra={
+                "stop_reason": stop_reason,
+                "steps_taken": pilot_meta.get("steps_taken") if pilot_meta else 0,
+                "final_pos": pilot_meta.get("final_pos") if pilot_meta else None,
+                "target_pos": pilot_meta.get("target_pos") if pilot_meta else [pt["x"], pt["y"]],
+                "used_v6_pilot": pilot_meta is not None,
+                "probe_method": pilot_meta.get("probe_method") if pilot_meta else None,
+                "pilot_ms": pilot_meta.get("elapsed_ms") if pilot_meta else None,
+                "trace": pilot_meta.get("trace") if pilot_meta else None,
+                "total_ms": total_ms,
+            },
+            stop_reason=stop_reason,
+            pkt_delta=pkt_delta,
+            is_action=True,
+            grid=grid,
+            max_w=max_w,
+            target_marker=(pt["x"], pt["y"]),
+        )
+
+    def goto(
+        self,
+        spec: str,
+        out_path: str,
+        *,
+        target: str = "game",
+        tracker: str = "yellow_slime",
+        color_rgb: Optional[list[int]] = None,
+        color_tol: int = 60,
+        max_ms: int = 3500,
+        poll_ms: int = 90,
+        arrive_px: int = 56,
+        room_pct: float = 45.0,
+        roi_y: Optional[list[int]] = None,
+        settle: bool = True,
+        grid: bool = True,
+        max_w: int = 768,
+        mode: str = "auto",
+    ) -> dict:
+        """Layer 2 LAN pilot (goto): steer character toward spec using fast LAN rgb332 color/diff tracking."""
+        t0 = time.monotonic()
+        pt = parse_target_point(spec, 1280, 720)
+        addr = resolve_target_addr(target)
+        label = f"goto({spec})"
+        plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1, fast_full=True)
+
+        req = {
+            "mode": "goto",
+            "addr": addr,
+            "target": target,
+            "target_x": pt["x"],
+            "target_y": pt["y"],
+            "tracker": tracker,
+            "color_rgb": color_rgb,
+            "color_tol": int(color_tol),
+            "max_ms": int(max_ms),
+            "poll_ms": int(poll_ms),
+            "arrive_px": int(arrive_px),
+            "room_pct": float(room_pct),
+            "settle": bool(settle),
+            "shot_cmd": plan["cmd"],
+        }
+        if roi_y is not None:
+            req["roi_y"] = list(roi_y)
+
+        pilot_meta = None
+        shot_meta = None
+        stop_reason = None
+        pkt_delta = None
+
+        if self._supports_v6_pilot is not False:
+            try:
+                self._clear_frame_cache()
+                body, _, pilot_meta = self.bridge.pilot(req)
+                self._supports_v6_pilot = True
+                stop_reason = pilot_meta.get("stop_reason")
+                pkt_delta = pilot_meta.get("pkt_delta")
+                if body is None:
+                    raise RuntimeError("Bridge /pilot returned no screenshot payload")
+                shot_meta = self.shots.decode_hd_payload(body, plan, out_path=None, skip_if_unchanged=True, return_image=True)
+            except EndpointUnsupportedError:
+                self._supports_v6_pilot = False
+
+        if shot_meta is None:
+            stop_reason = "unsupported_bridge"
+            shot_meta = self.shots._adaptive_shot(
+                "rgb565", None, mode=mode, codec="rle", accel=1,
+                skip_if_unchanged=True, return_image=True, fast_full=True,
+            )
+
+        hd_img = shot_meta.get("image") or self.shots.last_hd_img
+        if hd_img is None:
+            raise RuntimeError("No HD image decoded after goto()")
+        self._clear_frame_cache()
+        total_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return self._finalize_vlm_turn(
+            action_label=label,
+            hd_img=hd_img,
+            out_path=out_path,
+            shot_meta=shot_meta,
+            extra={
+                "stop_reason": stop_reason,
+                "start_pos": pilot_meta.get("start_pos") if pilot_meta else None,
+                "final_pos": pilot_meta.get("final_pos") if pilot_meta else None,
+                "target_pos": pilot_meta.get("target_pos") if pilot_meta else [pt["x"], pt["y"]],
+                "dist_px": pilot_meta.get("dist_px") if pilot_meta else None,
+                "polls": pilot_meta.get("polls") if pilot_meta else 0,
+                "used_v6_pilot": pilot_meta is not None,
+                "probe_method": pilot_meta.get("probe_method") if pilot_meta else None,
+                "pilot_ms": pilot_meta.get("elapsed_ms") if pilot_meta else None,
+                "trace": pilot_meta.get("trace") if pilot_meta else None,
+                "total_ms": total_ms,
+            },
+            stop_reason=stop_reason,
+            pkt_delta=pkt_delta,
+            is_action=True,
+            grid=grid,
+            max_w=max_w,
+            target_marker=(pt["x"], pt["y"]),
+        )
+
+    def crop_local(self, out_path: str, spec: str, scale: int = 1, remote_if_scaled: bool = True) -> dict:
+        """Zero-network 1:1 crop from cached 1280x720 HD frame, or remote bgr888 upgrade if cached frame is scaled."""
         hd_img = self.shots.last_hd_img
         if hd_img is None:
             # Fetch once if daemon has no cached frame yet
@@ -1189,7 +1411,32 @@ class XboxAgent:
             hd_img = meta.get("image") or self.shots.last_hd_img
         if hd_img is None:
             raise RuntimeError("No cached HD frame available for crop_local")
-        return crop_local_image(hd_img, spec, out_path, scale=scale)
+        if hd_img.size[0] >= 1280 or not remote_if_scaled:
+            res = crop_local_image(hd_img, spec, out_path, scale=scale)
+            res["remote_upgrade"] = False
+            return res
+
+        eff_scale = max(1, int(scale))
+        x, y, w, h = parse_grid_crop(spec, 1280, 720)
+        meta = self.crop(out_path, x, y, w, h, fmt="bgr888")
+        if eff_scale > 1:
+            with Image.open(out_path) as ci:
+                scaled = ci.convert("RGB").resize((w * eff_scale, h * eff_scale), Image.Resampling.NEAREST)
+            png_bytes = _atomic_save_png(scaled, out_path, compress_level=1)
+            self._clear_frame_cache()
+        else:
+            png_bytes = meta["png_bytes"]
+        return {
+            "out_path": os.path.abspath(out_path),
+            "crop": [x, y, w, h],
+            "out_size": [w * eff_scale, h * eff_scale],
+            "remote_upgrade": True,
+            "net_ms": meta["http_ms"],
+            "png_bytes": png_bytes,
+        }
+
+    def handoff(self, goal: Optional[str] = None) -> dict:
+        return self.tracker.handoff_summary(goal=goal)
 
     def history(self) -> dict:
         return {
@@ -1224,10 +1471,30 @@ def _resolve_daemon_sock(args) -> Optional[str]:
     return None
 
 
+def _parse_color_rgb(spec: Optional[str]) -> Optional[list[int]]:
+    if spec is None:
+        return None
+    parts = [p.strip() for p in str(spec).split(",") if p.strip()]
+    if len(parts) != 3:
+        raise ValueError(f"--color must be R,G,B (got {spec!r})")
+    vals: list[int] = []
+    for p in parts:
+        try:
+            v = int(p)
+        except ValueError as e:
+            raise ValueError(f"--color components must be integers 0..255 (got {spec!r})") from e
+        if v < 0 or v > 255:
+            raise ValueError(f"--color components must be in 0..255 (got {spec!r})")
+        vals.append(v)
+    return vals
+
+
 def _build_daemon_rpc_args(args) -> dict:
     cmd = args.cmd
     if cmd in ("health", "ensure", "state", "temps", "title", "history", "reset_session"):
         return {}
+    if cmd == "handoff":
+        return {"goal": args.goal}
     if cmd == "fps":
         return {"ms": args.ms}
     if cmd == "ls":
@@ -1318,8 +1585,45 @@ def _build_daemon_rpc_args(args) -> dict:
             "grid": not args.no_grid,
             "max_w": args.max_w,
         }
+    if cmd == "focus_click":
+        return {
+            "spec": args.spec,
+            "out": os.path.abspath(args.out),
+            "target": args.target,
+            "confirm": args.confirm,
+            "axes": args.axes,
+            "max_steps": args.max_steps,
+            "hold_ms": args.hold_ms,
+            "wait_ms": args.wait_ms,
+            "screen_change_pct": args.screen_change_pct,
+            "settle": not args.no_settle,
+            "grid": not args.no_grid,
+            "max_w": args.max_w,
+        }
+    if cmd == "goto":
+        color_rgb = args.color if isinstance(args.color, list) else _parse_color_rgb(args.color)
+        return {
+            "spec": args.spec,
+            "out": os.path.abspath(args.out),
+            "target": args.target,
+            "tracker": args.tracker,
+            "color_rgb": color_rgb,
+            "color_tol": args.tol,
+            "max_ms": args.max_ms,
+            "poll_ms": args.poll_ms,
+            "arrive_px": args.arrive_px,
+            "room_pct": args.room_pct,
+            "settle": not args.no_settle,
+            "grid": not args.no_grid,
+            "max_w": args.max_w,
+        }
     if cmd == "zoom":
-        return {"out": os.path.abspath(args.out), "spec": args.spec, "scale": args.scale}
+        return {
+            "out": os.path.abspath(args.out),
+            "spec": args.spec,
+            "scale": args.scale,
+            "remote_if_scaled": not args.local_only,
+        }
     if cmd == "note":
         return {"text": args.text}
     raise ValueError(cmd)
@@ -1342,6 +1646,8 @@ def _main(argv=None):
     sub.add_parser("title")
     sub.add_parser("history")
     sub.add_parser("reset_session")
+    phoff = sub.add_parser("handoff", help="Compact session relay summary for fresh agents")
+    phoff.add_argument("--goal", default=None)
     pnote = sub.add_parser("note"); pnote.add_argument("text")
     pfps = sub.add_parser("fps"); pfps.add_argument("ms", type=int, nargs="?", default=2000)
     pls = sub.add_parser("ls"); pls.add_argument("path", nargs="?", default="USB0:\\")
@@ -1403,10 +1709,40 @@ def _main(argv=None):
     pws.add_argument("--no-grid", action="store_true")
     pws.add_argument("--max-w", type=int, default=768)
 
+    pfc = sub.add_parser("focus_click", help="LAN pilot focus_click: steer UI focus to target cell/point and confirm")
+    pfc.add_argument("spec", help="Grid cell/range ('D2', 'C2:E3') or pixel point/rect ('x,y' or 'x,y,w,h')")
+    pfc.add_argument("out")
+    pfc.add_argument("--target", default="game")
+    pfc.add_argument("--confirm", default="a")
+    pfc.add_argument("--axes", default="both", choices=("both", "x", "y"))
+    pfc.add_argument("--max-steps", type=int, default=12)
+    pfc.add_argument("--hold-ms", type=int, default=None)
+    pfc.add_argument("--wait-ms", type=int, default=None)
+    pfc.add_argument("--screen-change-pct", type=float, default=40.0)
+    pfc.add_argument("--no-settle", action="store_true")
+    pfc.add_argument("--no-grid", action="store_true")
+    pfc.add_argument("--max-w", type=int, default=768)
+
+    pgoto = sub.add_parser("goto", help="LAN pilot goto: steer character toward target cell/point via rgb332 tracker")
+    pgoto.add_argument("spec", help="Grid cell/range ('D2', 'C2:E3') or pixel point/rect ('x,y' or 'x,y,w,h')")
+    pgoto.add_argument("out")
+    pgoto.add_argument("--target", default="game")
+    pgoto.add_argument("--tracker", default="yellow_slime", choices=("yellow_slime", "color", "diff"))
+    pgoto.add_argument("--color", default=None, type=_parse_color_rgb, help="RGB target color as R,G,B")
+    pgoto.add_argument("--tol", type=int, default=60)
+    pgoto.add_argument("--max-ms", type=int, default=3500)
+    pgoto.add_argument("--poll-ms", type=int, default=90)
+    pgoto.add_argument("--arrive-px", type=int, default=56)
+    pgoto.add_argument("--room-pct", type=float, default=45.0)
+    pgoto.add_argument("--no-settle", action="store_true")
+    pgoto.add_argument("--no-grid", action="store_true")
+    pgoto.add_argument("--max-w", type=int, default=768)
+
     pzoom = sub.add_parser("zoom", help="0-ms local 1:1 crop from cached HD frame (cell 'C2:E3' or 'x,y,w,h')")
     pzoom.add_argument("out")
     pzoom.add_argument("spec", help="Grid cell/range ('C2', 'B2:E4') or pixel rect 'x,y,w,h'")
     pzoom.add_argument("--scale", type=int, default=1)
+    pzoom.add_argument("--local-only", action="store_true", help="Always crop locally even when cached frame is scaled")
 
     # Classic commands (100% backwards-compatible)
     for name in ("nav", "std"):
@@ -1465,6 +1801,7 @@ def _main(argv=None):
         elif args.cmd == "ls": out = {"path": args.path, "lines": xb.ls(args.path)}
         elif args.cmd == "launch": out = xb.launch(args.xex_path)
         elif args.cmd == "history": out = xb.history()
+        elif args.cmd == "handoff": out = xb.handoff(goal=args.goal)
         elif args.cmd == "note": out = xb.add_note(args.text)
         elif args.cmd == "reset_session": out = xb.reset_session()
         elif args.cmd == "look":
@@ -1494,8 +1831,22 @@ def _main(argv=None):
                 args.out, max_ms=args.max_ms, poll_ms=args.poll_ms, stable_polls=args.stable_polls,
                 grid=(not args.no_grid), max_w=args.max_w,
             )
+        elif args.cmd == "focus_click":
+            out = xb.focus_click(
+                args.spec, args.out, target=args.target, confirm=args.confirm, axes=args.axes,
+                max_steps=args.max_steps, hold_ms=args.hold_ms, wait_ms=args.wait_ms,
+                screen_change_pct=args.screen_change_pct,
+                settle=(not args.no_settle), grid=(not args.no_grid), max_w=args.max_w,
+            )
+        elif args.cmd == "goto":
+            color_rgb = args.color if isinstance(args.color, list) else _parse_color_rgb(args.color)
+            out = xb.goto(
+                args.spec, args.out, target=args.target, tracker=args.tracker, color_rgb=color_rgb,
+                color_tol=args.tol, max_ms=args.max_ms, poll_ms=args.poll_ms, arrive_px=args.arrive_px,
+                room_pct=args.room_pct, settle=(not args.no_settle), grid=(not args.no_grid), max_w=args.max_w,
+            )
         elif args.cmd == "zoom":
-            out = xb.crop_local(args.out, args.spec, scale=args.scale)
+            out = xb.crop_local(args.out, args.spec, scale=args.scale, remote_if_scaled=(not args.local_only))
         elif args.cmd == "nav": out = xb.nav(args.out)
         elif args.cmd == "std": out = xb.std(args.out)
         elif args.cmd == "hd": out = xb.hd(args.out, mode=args.mode)

@@ -121,6 +121,46 @@ def parse_grid_crop(
     raise ValueError(f"Invalid crop spec {spec!r} (use 'C2', 'B2:E4', or 'x,y,w,h')")
 
 
+def _atomic_save_png(img: Image.Image, out_path: str, compress_level: int = 1) -> int:
+    """Atomically write PNG via same-dir temp file + os.replace so readers never see partial files."""
+    abs_path = os.path.abspath(out_path)
+    os.makedirs(os.path.dirname(abs_path) or ".", exist_ok=True)
+    tmp = f"{abs_path}.tmp.{os.getpid()}"
+    try:
+        img.save(tmp, format="PNG", compress_level=compress_level)
+        os.replace(tmp, abs_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return os.path.getsize(abs_path)
+
+
+def parse_target_point(
+    spec: str,
+    img_w: int = 1280,
+    img_h: int = 720,
+    cols: int = GRID_COLS,
+    rows: int = GRID_ROWS,
+) -> dict:
+    """Parse 'x,y', 'D2', 'C2:E3', or 'x,y,w,h' into a target center and bounding rect."""
+    s = spec.strip()
+    parts = [p.strip() for p in re.split(r"[,\s]+", s) if p.strip()]
+    if len(parts) == 2 and all(p.isdigit() for p in parts):
+        cx = max(0, min(img_w - 1, int(parts[0])))
+        cy = max(0, min(img_h - 1, int(parts[1])))
+        rect = [max(0, cx - 60), max(0, cy - 45), min(img_w, cx + 60), min(img_h, cy + 45)]
+        return {"x": cx, "y": cy, "rect": rect, "spec": spec}
+
+    x, y, w, h = parse_grid_crop(spec, img_w, img_h, cols, rows)
+    cx = x + w // 2
+    cy = y + h // 2
+    return {"x": cx, "y": cy, "rect": [x, y, x + w, y + h], "spec": spec}
+
+
 def crop_local_image(hd_img: Image.Image, spec: str, out_path: str, scale: int = 1) -> dict:
     """Zero-network 1:1 crop directly from cached HD image in RAM."""
     iw, ih = hd_img.size
@@ -128,14 +168,13 @@ def crop_local_image(hd_img: Image.Image, spec: str, out_path: str, scale: int =
     cropped = hd_img.crop((x, y, x + w, y + h))
     if scale > 1:
         cropped = cropped.resize((w * scale, h * scale), Image.Resampling.NEAREST)
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
-    cropped.save(out_path, format="PNG", compress_level=1)
+    png_bytes = _atomic_save_png(cropped, out_path, compress_level=1)
     return {
         "out_path": os.path.abspath(out_path),
         "crop": [x, y, w, h],
         "src_size": [iw, ih],
         "out_size": list(cropped.size),
-        "png_bytes": os.path.getsize(out_path),
+        "png_bytes": png_bytes,
         "net_ms": 0.0,
     }
 
@@ -153,6 +192,7 @@ def render_vlm_image(
     pkt_delta: Optional[int] = None,
     grid: bool = True,
     show_bbox: bool = True,
+    target_marker: Optional[tuple[int, int]] = None,
     max_w: int = 768,
     cols: int = GRID_COLS,
     rows: int = GRID_ROWS,
@@ -207,6 +247,15 @@ def render_vlm_image(
         box_col = (255, 180, 40, 210) if stuck else (60, 235, 140, 210)
         od.rectangle([sx0, sy0, sx1, sy1], outline=box_col, width=2)
 
+    if target_marker is not None:
+        tx, ty = target_marker
+        mx = max(0, min(vw - 1, int(round(tx * scale))))
+        my = max(0, min(vh - 1, int(round(ty * scale))))
+        marker_col = (0, 235, 255, 220)
+        od.ellipse([mx - 7, my - 7, mx + 7, my + 7], outline=marker_col, width=2)
+        od.line([(mx - 12, my), (mx + 12, my)], fill=marker_col, width=1)
+        od.line([(mx, my - 12), (mx, my + 12)], fill=marker_col, width=1)
+
     view_rgba = Image.alpha_composite(view.convert("RGBA"), overlay).convert("RGB")
 
     # Non-occluding top telemetry bar (final 768x460 stays <=768x768 -> 1 vision tile)
@@ -245,12 +294,11 @@ def render_vlm_image(
 
     cd.text((13, 8), bar_text[:118], fill=(238, 242, 250))
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
-    canvas.save(out_path, format="PNG", compress_level=1)
+    png_bytes = _atomic_save_png(canvas, out_path, compress_level=1)
     return {
         "vlm_path": os.path.abspath(out_path),
         "vlm_size": [vw, vh + BAR_H],
-        "png_bytes": os.path.getsize(out_path),
+        "png_bytes": png_bytes,
         "status_tag": status_tag,
         "bar_text": bar_text,
     }
@@ -406,4 +454,67 @@ class SessionTracker:
                 }
                 for h in self.history[-6:]
             ],
+        }
+
+    def handoff_summary(self, goal: Optional[str] = None, max_recent: int = 6) -> dict:
+        """Return compact session state and a 3-5 line relay summary for fresh subagents."""
+        last = self.history[-1] if self.history else None
+        last_action = last.get("action") if last else None
+        last_luma = last.get("luma") if last else None
+        notes = list(self.notes[-10:])
+        hist_slice = self.history[-max_recent:] if max_recent > 0 else []
+        recent = [
+            {
+                "t": h["turn"],
+                "act": h["action"],
+                "pct": h["pct_changed"],
+                "stop": h["stop_reason"],
+                "stuck": h["stuck"],
+                "loop": h["loop_turn"],
+            }
+            for h in hist_slice
+        ]
+
+        warnings = []
+        if last and last.get("loop_turn") is not None:
+            warnings.append(f"LOOP->T{last['loop_turn']:02d}")
+        if self.consecutive_stuck > 0:
+            warnings.append(f"STUCK({self.consecutive_stuck}x)")
+        if last_luma is not None and last_luma < 12.0:
+            warnings.append(f"DARK(luma={last_luma})")
+
+        recent_parts = []
+        for h in hist_slice:
+            flags = []
+            if h.get("pct_changed") is not None:
+                flags.append(f"{h['pct_changed']:.1f}%")
+            if h.get("stop_reason"):
+                flags.append(str(h["stop_reason"]))
+            if h.get("loop_turn") is not None:
+                flags.append(f"LOOP=T{h['loop_turn']:02d}")
+            elif h.get("stuck"):
+                flags.append("STUCK")
+            suffix = f"({','.join(flags)})" if flags else ""
+            recent_parts.append(f"T{h['turn']:02d}:{h['action']}{suffix}")
+
+        luma_str = f"{last_luma:.1f}" if isinstance(last_luma, (int, float)) else "n/a"
+        lines = [
+            f"Goal: {goal.strip() if goal and goal.strip() else '(unspecified)'}",
+            f"State: T{self.turn:02d} | stuck_streak={self.consecutive_stuck} | last={last_action or 'none'} | luma={luma_str}",
+        ]
+        if warnings:
+            lines.append(f"Warning: {', '.join(warnings)} — change direction or strategy.")
+        lines.append(f"Recent: {' -> '.join(recent_parts) if recent_parts else 'none'}")
+        if notes:
+            lines.append(f"Notes: {' ; '.join(notes)}")
+
+        return {
+            "goal": goal,
+            "turn": self.turn,
+            "consecutive_stuck": self.consecutive_stuck,
+            "last_action": last_action,
+            "last_luma": last_luma,
+            "notes": notes,
+            "recent": recent,
+            "handoff_text": "\n".join(lines),
         }

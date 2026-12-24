@@ -13,6 +13,8 @@ New in v6 (100% backwards-compatible with v4/v5 endpoints & x360shot v4d/v5):
       * hold_until: hold stick/button until wall/still, room_change/fade, or timeout.
       * tap_until: repeated menu taps until end-of-list (no_change) or screen transition.
       * wait_settled: wait in LAN for black fades / loading animations to settle.
+      * focus_click: navigate UI focus using probe bbox toward target_x/target_y and optionally confirm.
+      * goto: steer toward target_x/target_y using fast LAN rgb332 color/diff tracking.
 """
 import base64
 import hashlib
@@ -1108,14 +1110,60 @@ def lan_screen_probe(reset=False):
     prev = PROBE_STATE["prev_raw"]
     first = reset or prev is None or len(prev) != n or PROBE_STATE["w"] != out_w or PROBE_STATE["h"] != out_h
     pct = 0.0
+    bbox = None
     if not first:
         # Compare 2-pixel bytes with tolerance >=2 gray4 levels (~34 luma) to ignore minor dithering
         changed = 0
-        for a, b in zip(raw_b, prev):
-            if a != b:
-                if abs((a >> 4) - (b >> 4)) >= 2 or abs((a & 0x0F) - (b & 0x0F)) >= 2:
-                    changed += 1
+        stride = (out_w + 1) >> 1 if out_w > 0 else 0
+        min_bx = out_w
+        max_bx = -1
+        min_by = out_h
+        max_by = -1
+        if stride > 0 and out_h > 0:
+            for by in range(out_h):
+                row_off = by * stride
+                row_end = min(row_off + stride, n)
+                r_new = raw_b[row_off:row_end]
+                r_old = prev[row_off:row_end]
+                if r_new == r_old:
+                    continue
+                for xi, (a, b) in enumerate(zip(r_new, r_old)):
+                    if a != b:
+                        hi_chg = abs((a >> 4) - (b >> 4)) >= 2
+                        lo_chg = abs((a & 0x0F) - (b & 0x0F)) >= 2
+                        if hi_chg or lo_chg:
+                            changed += 1
+                            if by < min_by:
+                                min_by = by
+                            if by > max_by:
+                                max_by = by
+                            px0 = xi * 2
+                            if hi_chg:
+                                if px0 < min_bx:
+                                    min_bx = px0
+                                if px0 > max_bx:
+                                    max_bx = px0
+                            if lo_chg:
+                                px1 = min(out_w - 1, px0 + 1)
+                                if px1 < min_bx:
+                                    min_bx = px1
+                                if px1 > max_bx:
+                                    max_bx = px1
+        else:
+            for a, b in zip(raw_b, prev):
+                if a != b:
+                    if abs((a >> 4) - (b >> 4)) >= 2 or abs((a & 0x0F) - (b & 0x0F)) >= 2:
+                        changed += 1
         pct = round((changed * 100.0) / n, 2)
+        if changed > 0 and max_bx >= 0 and max_by >= 0:
+            sx = 1280.0 / out_w
+            sy = 720.0 / out_h
+            bbox = [
+                int(min_bx * sx),
+                int(min_by * sy),
+                min(1280, int(round((max_bx + 1) * sx))),
+                min(720, int(round((max_by + 1) * sy))),
+            ]
 
     PROBE_STATE["prev_raw"] = raw_b
     PROBE_STATE["w"] = out_w
@@ -1124,11 +1172,162 @@ def lan_screen_probe(reset=False):
         "pct": pct,
         "luma": avg_luma,
         "hash": fhash,
-        "bbox": None,
+        "bbox": bbox,
         "first": first,
         "ms": round((time.monotonic() - t0) * 1000.0, 1),
         "method": "gray4_probe",
     }
+
+
+_RGB332_LUMA = tuple(
+    ((((c >> 5) & 7) * 255 // 7) * 77 + (((c >> 2) & 7) * 255 // 7) * 150 + ((c & 3) * 255 // 3) * 29) >> 8
+    for c in range(256)
+)
+_X3S_FLAG_EXT_CODEC = 0x0010
+
+
+def lan_rgb332_frame():
+    """Fetch a 160x90 rgb332 raw frame from x360shot and return (raw_bytes, out_w, out_h, avg_luma)."""
+    payload, _ = xshot_fetch("SHOT full rgb332 8 raw 1")
+    if len(payload) < 28 or payload[:4] != b"X3S1":
+        raise RuntimeError("Bad X3S1 rgb332 header")
+    status, _fmt, out_w, out_h, comp, flags, raw_bytes, _, _ = struct.unpack(">HHHHHHIII", payload[4:28])
+    if status != 0:
+        raise RuntimeError(f"rgb332 SHOT failed status={status}")
+    raw = bytearray()
+    pos = 28
+    if comp == 0:
+        end = pos + raw_bytes
+        if end > len(payload):
+            raise RuntimeError(f"Short X3S1 rgb332 body {len(payload) - pos}/{raw_bytes}")
+        raw.extend(payload[pos:end])
+    elif comp == 1:
+        ext_mode = bool(flags & _X3S_FLAG_EXT_CODEC)
+        while pos + 8 <= len(payload):
+            bl_raw, bl_comp = struct.unpack(">II", payload[pos:pos + 8])
+            pos += 8
+            if bl_raw == 0 and bl_comp == 0:
+                break
+            if ext_mode:
+                tag_ch = (bl_raw >> 24) & 0xFF
+                val = bl_raw & 0x00FFFFFF
+                if tag_ch != ord("U") or bl_comp != val:
+                    raise RuntimeError(f"Unexpected rgb332 block tag={chr(tag_ch)!r} comp={bl_comp} raw={val}")
+            elif bl_comp != bl_raw:
+                raise RuntimeError(f"Unexpected compressed rgb332 block comp={bl_comp} raw={bl_raw}")
+            if pos + bl_comp > len(payload):
+                raise RuntimeError("Truncated X3S1 rgb332 block")
+            raw.extend(payload[pos:pos + bl_comp])
+            pos += bl_comp
+    else:
+        raise RuntimeError(f"Unsupported X3S1 rgb332 comp={comp}")
+
+    raw_b = bytes(raw)
+    if out_w <= 0 or out_h <= 0:
+        raise RuntimeError(f"Invalid rgb332 dimensions {out_w}x{out_h}")
+    if len(raw_b) != raw_bytes or len(raw_b) < out_w * out_h:
+        raise RuntimeError(f"rgb332 size mismatch got={len(raw_b)} hdr={raw_bytes} dims={out_w}x{out_h}")
+    sample = raw_b[::4]
+    avg_luma = int(sum(_RGB332_LUMA[c] for c in sample) / len(sample)) if sample else 0
+    return raw_b, out_w, out_h, avg_luma
+
+
+def _build_rgb332_lut(tracker="yellow_slime", color_rgb=None, tol=60):
+    """Precompute a 256-byte LUT (0 or 1) over all rgb332 pixel values."""
+    lut = bytearray(256)
+    if tracker == "yellow_slime" and color_rgb is None:
+        for c in range(256):
+            r = ((c >> 5) & 7) * 255 // 7
+            g = ((c >> 2) & 7) * 255 // 7
+            b = (c & 3) * 255 // 3
+            if r >= 170 and g >= 150 and b <= 115 and (r - b) >= 85 and (g - b) >= 75:
+                lut[c] = 1
+    else:
+        if color_rgb is None:
+            tr, tg, tb = 235, 220, 45
+        else:
+            tr, tg, tb = int(color_rgb[0]), int(color_rgb[1]), int(color_rgb[2])
+        max_dist = max(0, int(tol)) * 3
+        for c in range(256):
+            r = ((c >> 5) & 7) * 255 // 7
+            g = ((c >> 2) & 7) * 255 // 7
+            b = (c & 3) * 255 // 3
+            if abs(r - tr) + abs(g - tg) + abs(b - tb) <= max_dist:
+                lut[c] = 1
+    return bytes(lut)
+
+
+def _find_color_centroid(raw, w, h, lut, prev_xy=None, roi_y=(0, 720)):
+    """Locate color centroid in 1280x720 coordinates from an rgb332 grid frame."""
+    if w <= 0 or h <= 0 or len(raw) < w * h:
+        return None
+    y0 = max(0, min(h, int(roi_y[0] * h / 720.0)))
+    y1 = max(y0, min(h, int(roi_y[1] * h / 720.0)))
+    if y0 >= y1:
+        return None
+
+    def _scan_box(x0, x1, gy0, gy1):
+        sx = sy = cnt = 0
+        for y in range(gy0, gy1):
+            row_off = y * w
+            for x in range(x0, x1):
+                if lut[raw[row_off + x]]:
+                    sx += x
+                    sy += y
+                    cnt += 1
+        if cnt < 2:
+            return None
+        cx = max(0, min(1279, int(round(((sx / cnt) + 0.5) * 1280.0 / w))))
+        cy = max(0, min(719, int(round(((sy / cnt) + 0.5) * 720.0 / h))))
+        return (cx, cy, cnt)
+
+    if prev_xy is not None:
+        px = int(prev_xy[0] * w / 1280.0)
+        py = int(prev_xy[1] * h / 720.0)
+        lx0 = max(0, px - 28)
+        lx1 = min(w, px + 29)
+        ly0 = max(y0, py - 28)
+        ly1 = min(y1, py + 29)
+        if lx0 < lx1 and ly0 < ly1:
+            hit = _scan_box(lx0, lx1, ly0, ly1)
+            if hit is not None:
+                return hit
+
+    return _scan_box(0, w, y0, y1)
+
+
+def _find_diff_centroid(raw, prev_raw, w, h, roi_y=(0, 720)):
+    """Locate changed-pixel centroid inside roi_y and full-frame pct_changed for rgb332 frames."""
+    n = w * h
+    if w <= 0 or h <= 0 or len(raw) < n or len(prev_raw) < n:
+        return None, 0.0
+    y0 = max(0, min(h, int(roi_y[0] * h / 720.0)))
+    y1 = max(y0, min(h, int(roi_y[1] * h / 720.0)))
+    sx = sy = roi_cnt = total_cnt = 0
+    for y in range(h):
+        row_off = y * w
+        row_end = row_off + w
+        r_new = raw[row_off:row_end]
+        r_old = prev_raw[row_off:row_end]
+        if r_new == r_old:
+            continue
+        if y0 <= y < y1:
+            for x, (a, b) in enumerate(zip(r_new, r_old)):
+                if a != b:
+                    total_cnt += 1
+                    sx += x
+                    sy += y
+                    roi_cnt += 1
+        else:
+            for a, b in zip(r_new, r_old):
+                if a != b:
+                    total_cnt += 1
+    pct_changed = round((total_cnt * 100.0) / n, 2)
+    if roi_cnt < 2:
+        return None, pct_changed
+    cx = max(0, min(1279, int(round(((sx / roi_cnt) + 0.5) * 1280.0 / w))))
+    cy = max(0, min(719, int(round(((sy / roi_cnt) + 0.5) * 720.0 / h))))
+    return (cx, cy, roi_cnt), pct_changed
 
 
 def lan_wait_settled(max_ms=1200, poll_ms=120, black_luma=12, still_pct=2.0, stable_polls=1, reset_first=True):
@@ -1277,6 +1476,8 @@ def handle_pilot(req):
       - mode="hold_until": hold button/stick until wall/still, room_change/fade, any_change, or max_ms.
       - mode="tap_until": repeat taps until no_change (end of menu) or big_change (new screen) or max_taps.
       - mode="wait_settled": wait for fade/loading/animation to settle.
+      - mode="focus_click": steer UI focus using probe bbox toward target_x/target_y and optionally confirm.
+      - mode="goto": steer toward target_x/target_y using fast LAN rgb332 color/diff tracking.
     """
     t0 = time.monotonic()
     mode = str(req.get("mode", "hold_until")).strip().lower()
@@ -1316,6 +1517,7 @@ def handle_pilot(req):
     stop_reason = "timeout"
     taps_done = 0
     polls = 0
+    extra_meta = {}
 
     if mode == "wait_settled":
         max_ms = max(100, min(15000, int(req.get("max_ms", 4000))))
@@ -1432,8 +1634,394 @@ def handle_pilot(req):
                 max_ms=settle_max_ms, poll_ms=120, black_luma=black_luma,
                 still_pct=2.5, stable_polls=1, reset_first=True,
             )
+
+    elif mode == "focus_click":
+        if req.get("target_x") is None or req.get("target_y") is None:
+            raise ValueError("focus_click requires target_x and target_y")
+        tx = max(0, min(1280, int(req["target_x"])))
+        ty = max(0, min(720, int(req["target_y"])))
+        raw_rect = req.get("target_rect")
+        if raw_rect is not None:
+            if not isinstance(raw_rect, (list, tuple)) or len(raw_rect) != 4:
+                raise ValueError("target_rect must be [x0, y0, x1, y1]")
+            target_rect = [int(v) for v in raw_rect]
+            if target_rect[0] > target_rect[2] or target_rect[1] > target_rect[3]:
+                raise ValueError("target_rect must satisfy x0 <= x1 and y0 <= y1")
+        else:
+            target_rect = [tx - 80, ty - 60, tx + 80, ty + 60]
+
+        raw_confirm = req.get("confirm", "a")
+        confirm_btn = None if raw_confirm is None else str(raw_confirm).strip().lower()
+        if confirm_btn in ("", "none"):
+            confirm_btn = None
+        elif confirm_btn not in VALID_BUTTONS:
+            raise ValueError(f"unknown confirm button {raw_confirm!r}")
+
+        axes = str(req.get("axes", "both")).strip().lower()
+        if axes not in ("both", "x", "y"):
+            raise ValueError(f"invalid axes {axes!r} (expected both, x, or y)")
+
+        is_dash = (int(addr, 16) == SLOT0_ADDR) or str(raw_target or "").strip().lower() in ("aurora", "dash", "dashboard")
+        max_steps = max(1, min(25, int(req.get("max_steps", 12))))
+        hold_ms = max(40, min(2000, int(req.get("hold_ms", 100 if is_dash else 180))))
+        wait_ms = max(40, min(2000, int(req.get("wait_ms", 130 if is_dash else 220))))
+        tol_x = max(0, int(req.get("tol_x", 85)))
+        tol_y = max(0, int(req.get("tol_y", 65)))
+        screen_change_pct = max(1.0, min(100.0, float(req.get("screen_change_pct", 40.0))))
+
+        raw_start = req.get("start_pos")
+        cur_pos = None
+        if raw_start is not None:
+            if not isinstance(raw_start, (list, tuple)) or len(raw_start) != 2:
+                raise ValueError("start_pos must be [x, y]")
+            cur_pos = [int(raw_start[0]), int(raw_start[1])]
+
+        opp = {"left": "right", "right": "left", "up": "down", "down": "up"}
+        blocked_dirs = set()
+        reversals = 0
+        last_dir = None
+        steps_taken = 0
+        stop_reason = "max_steps"
+
+        def _in_target(pos):
+            px, py = pos[0], pos[1]
+            in_rect = (
+                (target_rect[0] - 16) <= px <= (target_rect[2] + 16)
+                and (target_rect[1] - 16) <= py <= (target_rect[3] + 16)
+            )
+            return in_rect or (abs(px - tx) <= tol_x and abs(py - ty) <= tol_y)
+
+        def _focus_candidates(pos):
+            cands = []
+            if pos is None:
+                if axes != "y":
+                    fx = "left" if tx < 640 else "right"
+                    cands.extend([fx, opp[fx]])
+                if axes != "x":
+                    cands.extend(["down", "up"])
+            else:
+                dx = tx - pos[0]
+                dy = ty - pos[1]
+                if axes == "both":
+                    if abs(dx) >= abs(dy):
+                        if dx != 0:
+                            cands.append("right" if dx > 0 else "left")
+                        if dy != 0:
+                            cands.append("down" if dy > 0 else "up")
+                    else:
+                        if dy != 0:
+                            cands.append("down" if dy > 0 else "up")
+                        if dx != 0:
+                            cands.append("right" if dx > 0 else "left")
+                elif axes == "x":
+                    if dx != 0:
+                        cands.append("right" if dx > 0 else "left")
+                else:
+                    if dy != 0:
+                        cands.append("down" if dy > 0 else "up")
+            return [d for d in cands if d not in blocked_dirs]
+
+        def _confirm_focus():
+            if confirm_btn:
+                run_seq(
+                    {
+                        "addr": addr,
+                        "steps": [{"buttons": [confirm_btn], "hold_ms": hold_ms, "wait_ms": wait_ms}],
+                        "auto_neutral": True,
+                    },
+                    prefer_v5=True,
+                )
+                if settle and settle_max_ms > 0:
+                    lan_wait_settled(
+                        max_ms=settle_max_ms, poll_ms=120, black_luma=black_luma,
+                        still_pct=2.5, stable_polls=1, reset_first=True,
+                    )
+                return "clicked"
+            return "focused"
+
+        lan_screen_probe(reset=True)
+
+        if cur_pos is not None and _in_target(cur_pos):
+            stop_reason = _confirm_focus()
+        else:
+            for _ in range(max_steps):
+                cands = _focus_candidates(cur_pos)
+                if not cands:
+                    stop_reason = "edge_blocked"
+                    break
+                chosen_dir = cands[0]
+                if last_dir is not None and opp.get(last_dir) == chosen_dir:
+                    reversals += 1
+                    if reversals >= 3:
+                        stop_reason = "oscillating"
+                        break
+
+                run_seq(
+                    {
+                        "addr": addr,
+                        "steps": [{"buttons": [chosen_dir], "hold_ms": hold_ms, "wait_ms": wait_ms}],
+                        "auto_neutral": True,
+                    },
+                    prefer_v5=True,
+                )
+                steps_taken += 1
+                last_dir = chosen_dir
+                p = lan_screen_probe(reset=False)
+                polls += 1
+                bbox = p.get("bbox")
+                entry = {
+                    "step": steps_taken,
+                    "dir": chosen_dir,
+                    "pct": p["pct"],
+                    "bbox": bbox,
+                    "pos": list(cur_pos) if cur_pos is not None else None,
+                }
+                trace.append(entry)
+
+                if p["luma"] < black_luma or p["pct"] >= screen_change_pct:
+                    stop_reason = "screen_change"
+                    break
+
+                if p["pct"] <= 0.4 or not bbox:
+                    blocked_dirs.add(chosen_dir)
+                    if not _focus_candidates(cur_pos):
+                        stop_reason = "edge_blocked"
+                        break
+                    continue
+
+                bx0, by0, bx1, by1 = bbox
+                bw = bx1 - bx0
+                bh = by1 - by0
+                if chosen_dir == "right":
+                    fx = int(bx0 + (0.78 if bw >= 180 else 0.5) * bw)
+                    fy = (by0 + by1) // 2
+                elif chosen_dir == "left":
+                    fx = int(bx0 + (0.22 if bw >= 180 else 0.5) * bw)
+                    fy = (by0 + by1) // 2
+                elif chosen_dir == "down":
+                    fx = (bx0 + bx1) // 2
+                    fy = int(by0 + (0.78 if bh >= 140 else 0.5) * bh)
+                else:
+                    fx = (bx0 + bx1) // 2
+                    fy = int(by0 + (0.22 if bh >= 140 else 0.5) * bh)
+
+                cur_pos = [fx, fy]
+                blocked_dirs.discard(opp[chosen_dir])
+                entry["pos"] = list(cur_pos)
+
+                if _in_target(cur_pos):
+                    stop_reason = _confirm_focus()
+                    break
+
+        taps_done = steps_taken + (1 if stop_reason == "clicked" else 0)
+        extra_meta = {
+            "final_pos": cur_pos,
+            "target_pos": [tx, ty],
+            "steps_taken": steps_taken,
+        }
+
+    elif mode == "goto":
+        if req.get("target_x") is None or req.get("target_y") is None:
+            raise ValueError("goto requires target_x and target_y")
+        tx = max(0, min(1280, int(req["target_x"])))
+        ty = max(0, min(720, int(req["target_y"])))
+        tracker = str(req.get("tracker", "yellow_slime")).strip().lower()
+        if tracker not in ("yellow_slime", "color", "diff"):
+            raise ValueError(f"invalid tracker {tracker!r} (expected yellow_slime, color, or diff)")
+
+        raw_color = req.get("color_rgb")
+        color_rgb = None
+        if raw_color is not None:
+            if isinstance(raw_color, str):
+                parts = [p.strip() for p in raw_color.split(",") if p.strip()]
+            elif isinstance(raw_color, (list, tuple)):
+                parts = list(raw_color)
+            else:
+                raise ValueError("color_rgb must be [r, g, b]")
+            if len(parts) != 3:
+                raise ValueError("color_rgb must have 3 components [r, g, b]")
+            color_rgb = [int(v) for v in parts]
+            if any(v < 0 or v > 255 for v in color_rgb):
+                raise ValueError("color_rgb values must be in 0..255")
+
+        color_tol = max(0, min(255, int(req.get("color_tol", 60))))
+        max_ms = max(200, min(10000, int(req.get("max_ms", 3500))))
+        poll_ms = max(40, min(300, int(req.get("poll_ms", 90))))
+        arrive_px = max(0, int(req.get("arrive_px", 56)))
+        room_pct = float(req.get("room_pct", 45.0))
+        stuck_polls = max(1, min(20, int(req.get("stuck_polls", 4))))
+
+        raw_roi_y = req.get("roi_y")
+        if raw_roi_y is not None:
+            if not isinstance(raw_roi_y, (list, tuple)) or len(raw_roi_y) != 2:
+                raise ValueError("roi_y must be [y0, y1]")
+            ry0 = max(0, min(720, int(raw_roi_y[0])))
+            ry1 = max(0, min(720, int(raw_roi_y[1])))
+            if ry0 >= ry1:
+                raise ValueError("roi_y must satisfy y0 < y1")
+            roi_y = (ry0, ry1)
+        else:
+            roi_y = (40, 700)
+
+        lut = _build_rgb332_lut(tracker, color_rgb, color_tol) if tracker != "diff" else None
+        raw0, fw, fh, _luma0 = lan_rgb332_frame()
+        if tracker != "diff":
+            c0 = _find_color_centroid(raw0, fw, fh, lut, None, roi_y)
+            if c0 is None:
+                start_pos = None
+                cur_pos = None
+                stop_reason = "target_lost"
+            else:
+                start_pos = [c0[0], c0[1]]
+                cur_pos = list(start_pos)
+        else:
+            start_pos = None
+            cur_pos = [640, 360]
+
+        if stop_reason != "target_lost":
+            if tracker != "diff" and abs(tx - cur_pos[0]) <= arrive_px and abs(ty - cur_pos[1]) <= arrive_px:
+                stop_reason = "arrived"
+            else:
+                prev_raw = raw0
+                prev_pos = list(cur_pos)
+                cur_dir = None
+                stalled_axes = set()
+                stuck_streak = 0
+                lost_streak = 0
+                hold_t0 = time.monotonic()
+                try:
+                    while True:
+                        dx = tx - cur_pos[0]
+                        dy = ty - cur_pos[1]
+                        if (tracker != "diff" or start_pos is not None) and abs(dx) <= arrive_px and abs(dy) <= arrive_px:
+                            stop_reason = "arrived"
+                            break
+
+                        need_x = abs(dx) > arrive_px
+                        need_y = abs(dy) > arrive_px
+                        if not need_x and not need_y:
+                            need_x = dx != 0
+                            need_y = dy != 0
+                            if not need_x and not need_y:
+                                stop_reason = "arrived"
+                                break
+
+                        cur_axis = "x" if cur_dir in ("left", "right") else ("y" if cur_dir in ("up", "down") else None)
+                        avail_x = need_x and ("x" not in stalled_axes)
+                        avail_y = need_y and ("y" not in stalled_axes)
+                        if not avail_x and not avail_y:
+                            stop_reason = "wall"
+                            break
+
+                        if avail_x and avail_y:
+                            if cur_axis == "x" and abs(dy) <= abs(dx) + 20:
+                                chosen_axis = "x"
+                            elif cur_axis == "y" and abs(dx) <= abs(dy) + 20:
+                                chosen_axis = "y"
+                            else:
+                                chosen_axis = "x" if abs(dx) >= abs(dy) else "y"
+                        else:
+                            chosen_axis = "x" if avail_x else "y"
+
+                        desired_dir = ("right" if dx > 0 else "left") if chosen_axis == "x" else ("down" if dy > 0 else "up")
+                        if desired_dir != cur_dir:
+                            lan_set_input(addr, encode_report11({"buttons": [desired_dir]}))
+                            cur_dir = desired_dir
+
+                        time.sleep(poll_ms / 1000.0)
+                        elapsed_ms = int((time.monotonic() - hold_t0) * 1000.0)
+                        raw, fw, fh, luma = lan_rgb332_frame()
+                        polls += 1
+                        diff_c, diff_pct = _find_diff_centroid(raw, prev_raw, fw, fh, roi_y)
+
+                        if luma < black_luma or diff_pct >= room_pct:
+                            stop_reason = "room_change"
+                            if len(trace) < 32:
+                                trace.append({"t_ms": elapsed_ms, "dir": cur_dir, "pos": list(cur_pos), "diff_pct": diff_pct, "luma": luma})
+                            break
+
+                        if tracker != "diff":
+                            c = _find_color_centroid(raw, fw, fh, lut, cur_pos, roi_y)
+                            if c is None:
+                                lost_streak += 1
+                                new_pos = list(cur_pos)
+                                if lost_streak >= 2:
+                                    if len(trace) < 32:
+                                        trace.append({"t_ms": elapsed_ms, "dir": cur_dir, "pos": list(cur_pos), "diff_pct": diff_pct, "luma": luma, "lost": lost_streak})
+                                    stop_reason = "target_lost"
+                                    break
+                            else:
+                                lost_streak = 0
+                                new_pos = [c[0], c[1]]
+                        else:
+                            if diff_c is not None:
+                                new_pos = [diff_c[0], diff_c[1]]
+                                if start_pos is None:
+                                    start_pos = list(new_pos)
+                            else:
+                                new_pos = list(cur_pos)
+
+                        moved = ((new_pos[0] - prev_pos[0]) ** 2 + (new_pos[1] - prev_pos[1]) ** 2) ** 0.5
+                        if moved < 12.0:
+                            stuck_streak += 1
+                        else:
+                            stuck_streak = 0
+                            if moved >= 20.0:
+                                stalled_axes.clear()
+
+                        prev_raw = raw
+                        cur_pos = new_pos
+                        prev_pos = list(new_pos)
+
+                        if len(trace) < 32:
+                            trace.append({
+                                "t_ms": elapsed_ms,
+                                "dir": cur_dir,
+                                "pos": list(cur_pos),
+                                "diff_pct": diff_pct,
+                                "luma": luma,
+                            })
+
+                        if (tracker != "diff" or start_pos is not None) and abs(tx - cur_pos[0]) <= arrive_px and abs(ty - cur_pos[1]) <= arrive_px:
+                            stop_reason = "arrived"
+                            break
+
+                        if stuck_streak >= stuck_polls:
+                            stalled_axes.add(chosen_axis)
+                            other_axis = "y" if chosen_axis == "x" else "x"
+                            other_need = (abs(ty - cur_pos[1]) > arrive_px) if other_axis == "y" else (abs(tx - cur_pos[0]) > arrive_px)
+                            if other_axis not in stalled_axes and other_need:
+                                stuck_streak = 0
+                                continue
+                            stop_reason = "wall"
+                            break
+
+                        if elapsed_ms >= max_ms:
+                            stop_reason = "timeout"
+                            break
+                finally:
+                    lan_set_input(addr, NEUTRAL_11)
+
+            if settle and settle_max_ms > 0 and stop_reason == "room_change":
+                lan_wait_settled(
+                    max_ms=settle_max_ms, poll_ms=120, black_luma=black_luma,
+                    still_pct=2.5, stable_polls=1, reset_first=True,
+                )
+
+        dist_px = (
+            round(((tx - cur_pos[0]) ** 2 + (ty - cur_pos[1]) ** 2) ** 0.5, 1)
+            if cur_pos is not None else None
+        )
+        extra_meta = {
+            "start_pos": start_pos,
+            "final_pos": cur_pos,
+            "target_pos": [tx, ty],
+            "dist_px": dist_px,
+            "tracker": tracker,
+        }
+
     else:
-        raise ValueError(f"unknown pilot mode {mode!r} (expected hold_until, tap_until, or wait_settled)")
+        raise ValueError(f"unknown pilot mode {mode!r} (expected hold_until, tap_until, wait_settled, focus_click, or goto)")
 
     pkt_delta = None
     if slot_idx is not None and pkt_before is not None:
@@ -1459,9 +2047,10 @@ def handle_pilot(req):
         "pkt_delta": pkt_delta,
         "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
         "probe_method": "tilehash" if XSHOT.is_v5() else "gray4_probe",
-        "trace": trace[-12:],
+        "trace": trace[-32:] if mode in ("focus_click", "goto") else trace[-12:],
         "shot_bytes": len(shot_payload) if shot_payload is not None else 0,
     }
+    meta.update(extra_meta)
     return shot_payload, shot_hdrs, meta
 
 
@@ -1630,6 +2219,7 @@ class Handler(BaseHTTPRequestHandler):
                     "features": [
                         "shot_bin", "shot_delta", "seq", "strict_seq", "press", "ls",
                         "keepalive", "xshot", "xshot_keepalive", "act", "pilot",
+                        "focus_click", "goto",
                     ],
                     "setmem_restricted": not ALLOW_ANY_SETMEM,
                     "xshot_v5": XSHOT.v5_capable,
