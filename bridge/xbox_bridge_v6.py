@@ -1667,6 +1667,7 @@ def handle_pilot(req):
         wait_ms = max(40, min(2000, int(req.get("wait_ms", 130 if is_dash else 220))))
         tol_x = max(0, int(req.get("tol_x", 85)))
         tol_y = max(0, int(req.get("tol_y", 65)))
+        screen_change_pct = max(1.0, min(100.0, float(req.get("screen_change_pct", 40.0))))
 
         raw_start = req.get("start_pos")
         cur_pos = None
@@ -1740,7 +1741,7 @@ def handle_pilot(req):
 
         lan_screen_probe(reset=True)
 
-        if cur_pos is not None and _in_target(cur_pos) and not _focus_candidates(cur_pos):
+        if cur_pos is not None and _in_target(cur_pos):
             stop_reason = _confirm_focus()
         else:
             for _ in range(max_steps):
@@ -1777,7 +1778,7 @@ def handle_pilot(req):
                 }
                 trace.append(entry)
 
-                if p["luma"] < black_luma or p["pct"] >= 40.0:
+                if p["luma"] < black_luma or p["pct"] >= screen_change_pct:
                     stop_reason = "screen_change"
                     break
 

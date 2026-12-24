@@ -1215,6 +1215,7 @@ class XboxAgent:
         max_steps: int = 12,
         hold_ms: Optional[int] = None,
         wait_ms: Optional[int] = None,
+        screen_change_pct: float = 40.0,
         settle: bool = True,
         grid: bool = True,
         max_w: int = 768,
@@ -1237,6 +1238,7 @@ class XboxAgent:
             "confirm": confirm,
             "axes": axes,
             "max_steps": int(max_steps),
+            "screen_change_pct": float(screen_change_pct),
             "settle": bool(settle),
             "shot_cmd": plan["cmd"],
         }
@@ -1593,6 +1595,7 @@ def _build_daemon_rpc_args(args) -> dict:
             "max_steps": args.max_steps,
             "hold_ms": args.hold_ms,
             "wait_ms": args.wait_ms,
+            "screen_change_pct": args.screen_change_pct,
             "settle": not args.no_settle,
             "grid": not args.no_grid,
             "max_w": args.max_w,
@@ -1715,6 +1718,7 @@ def _main(argv=None):
     pfc.add_argument("--max-steps", type=int, default=12)
     pfc.add_argument("--hold-ms", type=int, default=None)
     pfc.add_argument("--wait-ms", type=int, default=None)
+    pfc.add_argument("--screen-change-pct", type=float, default=40.0)
     pfc.add_argument("--no-settle", action="store_true")
     pfc.add_argument("--no-grid", action="store_true")
     pfc.add_argument("--max-w", type=int, default=768)
@@ -1831,6 +1835,7 @@ def _main(argv=None):
             out = xb.focus_click(
                 args.spec, args.out, target=args.target, confirm=args.confirm, axes=args.axes,
                 max_steps=args.max_steps, hold_ms=args.hold_ms, wait_ms=args.wait_ms,
+                screen_change_pct=args.screen_change_pct,
                 settle=(not args.no_settle), grid=(not args.no_grid), max_w=args.max_w,
             )
         elif args.cmd == "goto":

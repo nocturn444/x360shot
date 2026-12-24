@@ -330,6 +330,7 @@ class DaemonState:
                     max_steps=int(args.get("max_steps", 12)),
                     hold_ms=args.get("hold_ms"),
                     wait_ms=args.get("wait_ms"),
+                    screen_change_pct=float(args.get("screen_change_pct", 40.0)),
                     settle=bool(args.get("settle", True)),
                     grid=bool(args.get("grid", True)),
                     max_w=int(args.get("max_w", 768)),

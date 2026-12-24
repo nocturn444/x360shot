@@ -1050,6 +1050,48 @@ class TestEndToEndV6Stack(unittest.TestCase):
                     r2 = xb.focus_click("E3", out2, target="aurora", confirm="a", hold_ms=40, wait_ms=40)
                     self.assertEqual(r2["stop_reason"], "screen_change")
                     self.assertFalse(any(int(rep[10:12], 16) & 0x20 for rep in mock.focus_press_reports))
+
+                    # Start already inside target_rect (offset from exact center) clicks immediately (0 move steps)
+                    mock.focus_press_reports.clear()
+                    mock.probe_seq = [(0, 90, "h0", 0, 0)]
+                    body_in, _, meta_in = xb.bridge.pilot({
+                        "mode": "focus_click",
+                        "target": "aurora",
+                        "target_x": 400,
+                        "target_y": 216,
+                        "target_rect": [320, 144, 480, 288],
+                        "start_pos": [350, 180],
+                        "confirm": "a",
+                        "hold_ms": 40,
+                        "wait_ms": 40,
+                        "settle": False,
+                    })
+                    self.assertIsNotNone(body_in)
+                    self.assertEqual(meta_in["stop_reason"], "clicked")
+                    self.assertEqual(meta_in["steps_taken"], 0)
+                    self.assertTrue(any(int(rep[10:12], 16) & 0x20 for rep in mock.focus_press_reports))
+
+                    # Custom screen_change_pct avoids premature abort on animated backgrounds (~65% wave diff)
+                    mock.focus_press_reports.clear()
+                    mock.probe_seq = [
+                        (0, 90, "a0", 0, 0),
+                        (650, 85, "a1", 0, 0),
+                    ]
+                    _, _, meta_anim = xb.bridge.pilot({
+                        "mode": "focus_click",
+                        "target": "aurora",
+                        "target_x": 400,
+                        "target_y": 216,
+                        "target_rect": [320, 144, 480, 288],
+                        "confirm": "a",
+                        "hold_ms": 40,
+                        "wait_ms": 40,
+                        "max_steps": 1,
+                        "screen_change_pct": 85.0,
+                        "settle": False,
+                    })
+                    self.assertNotEqual(meta_anim["stop_reason"], "screen_change")
+                    self.assertEqual(meta_anim["steps_taken"], 1)
                 finally:
                     xb.bridge.close()
         finally:
