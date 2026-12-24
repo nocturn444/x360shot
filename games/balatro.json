@@ -1,0 +1,11 @@
+{
+  "name": "Balatro (Love360)",
+  "match": ["love360", "balatro"],
+  "target": "game",
+  "hold_ms": 120,
+  "wait_ms": 180,
+  "settle_max_ms": 2200,
+  "still_pct": 3.5,
+  "adaptive_settle": true,
+  "stable_polls": 2
+}

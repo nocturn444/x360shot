@@ -1499,6 +1499,86 @@ class TestEndToEndV6Stack(unittest.TestCase):
             srv.server_close()
             mock.close()
 
+    def test_tap_hold_presets_and_game_profile(self):
+        from xbox_agent import load_game_profile
+        self.assertEqual(parse_macro_steps("a", target="game"), [{"buttons": ["a"], "hold_ms": 120, "wait_ms": 180}])
+        self.assertEqual(parse_macro_steps("a", target="game", preset="hold"), [{"buttons": ["a"], "hold_ms": 300, "wait_ms": 250}])
+        self.assertEqual(parse_macro_steps("a:350:100", target="game", preset="tap"), [{"buttons": ["a"], "hold_ms": 350, "wait_ms": 100}])
+
+        prof = load_game_profile("USB0:\\Love360\\default.xex")
+        self.assertIsNotNone(prof)
+        self.assertEqual(prof["slug"], "balatro")
+        self.assertEqual(prof["hold_ms"], 120)
+        self.assertEqual(prof["wait_ms"], 180)
+        self.assertTrue(prof.get("guide_path", "").endswith("games/balatro.md"))
+
+        token = "test-secret-prof"
+        mock = MockXboxServers(v5_mode=True)
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                xb = XboxAgent(BridgeClient(url, token=token), state_file=os.path.join(td, "prof.json"))
+                try:
+                    lres = xb.launch("USB0:\\Love360\\default.xex")
+                    self.assertEqual(lres["profile"], "balatro")
+                    self.assertTrue(lres["guide"].endswith("games/balatro.md"))
+                    mock.probe_seq = [(0, 90, "p0", 0, 0), (450, 90, "p1", 0, 0), (90, 90, "p2", 0, 0), (80, 90, "p3", 0, 0)]
+                    out_p = os.path.join(td, "bal_act.png")
+                    ares = xb.act("a", out_p, target="game")
+                    self.assertEqual(ares["profile"], "balatro")
+                    self.assertEqual(ares["settle_reason"], "adaptive_calm")
+                    self.assertTrue(any(c.startswith("PRESS ") and " 120 " in c for c in mock.xshot_cmds), mock.xshot_cmds)
+                finally:
+                    xb.bridge.close()
+        finally:
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
+
+    def test_adaptive_settle_calm_and_steady_baseline(self):
+        token = "test-secret-adaptive"
+        mock = MockXboxServers(v5_mode=True)
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        try:
+            # Burst then calm above fixed 3.5% still_pct settles adaptively
+            mock.probe_seq = [
+                (0, 90, "a0", 0, 0),
+                (500, 90, "a1", 0, 0),
+                (90, 90, "a2", 0, 0),
+                (85, 90, "a3", 0, 0),
+            ]
+            r_calm = mod.lan_wait_settled(max_ms=1500, poll_ms=30, still_pct=3.5, stable_polls=2, adaptive=True)
+            self.assertTrue(r_calm["settled"], r_calm)
+            self.assertEqual(r_calm["reason"], "adaptive_calm")
+
+            # Steady animated CRT baseline (~8-9%) settles without eating timeout
+            mock.probe_seq = [
+                (0, 90, "b0", 0, 0),
+                (80, 90, "b1", 0, 0),
+                (90, 90, "b2", 0, 0),
+                (85, 90, "b3", 0, 0),
+            ]
+            r_base = mod.lan_wait_settled(max_ms=1500, poll_ms=30, still_pct=3.5, stable_polls=2, adaptive=True)
+            self.assertTrue(r_base["settled"], r_base)
+            self.assertEqual(r_base["reason"], "steady_baseline")
+
+            # Legacy adaptive=False still times out on ~8-9% noise
+            mock.probe_seq = [
+                (0, 90, "c0", 0, 0),
+                (80, 90, "c1", 0, 0),
+                (90, 90, "c2", 0, 0),
+                (85, 90, "c3", 0, 0),
+            ]
+            r_strict = mod.lan_wait_settled(max_ms=160, poll_ms=40, still_pct=3.5, stable_polls=2, adaptive=False)
+            self.assertFalse(r_strict["settled"], r_strict)
+            self.assertEqual(r_strict["reason"], "timeout")
+        finally:
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

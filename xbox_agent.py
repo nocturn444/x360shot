@@ -106,19 +106,58 @@ def resolve_target_addr(target: str) -> str:
     raise ValueError(f"Unknown target {target!r} (use 'game', 'aurora', 'slot0'..'slot3', or 0xXXXXXXXX)")
 
 
+GAMES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "games")
+TAP_PRESET = (120, 180)   # crisp UI/card tap (avoids accidental drag/long-press in Balatro etc.)
+HOLD_PRESET = (300, 250)  # sustained press for games requiring longer button holds
+DASH_PRESET = (110, 130)  # Aurora dashboard menus
+
+
+def load_game_profile(name_or_xex: Optional[str]) -> Optional[dict]:
+    """Load a per-game timing profile from games/<slug>.json by slug or .xex substring match."""
+    if not name_or_xex or not os.path.isdir(GAMES_DIR):
+        return None
+    needle = str(name_or_xex).strip().replace("/", "\\").lower()
+    if not needle:
+        return None
+    direct = os.path.join(GAMES_DIR, f"{needle}.json")
+    candidates = [direct] if os.path.isfile(direct) else []
+    for fn in sorted(os.listdir(GAMES_DIR)):
+        if fn.endswith(".json"):
+            p = os.path.join(GAMES_DIR, fn)
+            if p not in candidates:
+                candidates.append(p)
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                prof = json.load(f)
+        except Exception:
+            continue
+        slug = os.path.splitext(os.path.basename(path))[0]
+        matches = [str(m).lower() for m in (prof.get("match") or [])]
+        if path == direct or slug.lower() == needle or any(m and m in needle for m in matches):
+            out = dict(prof)
+            out["slug"] = slug
+            guide = os.path.join(GAMES_DIR, f"{slug}.md")
+            if os.path.isfile(guide):
+                out["guide_path"] = guide
+            return out
+    return None
+
+
 def parse_macro_steps(
     macro,
     *,
     target: str = "game",
     hold_ms: Optional[int] = None,
     wait_ms: Optional[int] = None,
+    preset: Optional[str] = None,
 ) -> list[dict]:
     """
     Parse compact macro syntax into validated /seq steps.
 
     Examples:
-      "a"                    -> single press A
-      "down,down,down,a"     -> 4 sequential presses in 1 RTT
+      "a"                    -> single tap A (120/180 ms default for games, 110/130 for Aurora)
+      "down,down,down,a"     -> 4 sequential taps in 1 RTT
       "right:850"            -> hold right for 850 ms
       "rb+right:300:200"     -> hold RB+RIGHT for 300 ms, wait 200 ms
       "sleep:500"            -> sleep 500 ms
@@ -133,8 +172,16 @@ def parse_macro_steps(
 
     addr = resolve_target_addr(target)
     is_dash = (addr == SLOT0_ADDR)
-    def_hold = int(hold_ms) if hold_ms is not None else (110 if is_dash else 300)
-    def_wait = int(wait_ms) if wait_ms is not None else (130 if is_dash else 300)
+    if preset == "hold":
+        base_hold, base_wait = HOLD_PRESET
+    elif preset == "tap":
+        base_hold, base_wait = TAP_PRESET
+    elif is_dash:
+        base_hold, base_wait = DASH_PRESET
+    else:
+        base_hold, base_wait = TAP_PRESET
+    def_hold = int(hold_ms) if hold_ms is not None else base_hold
+    def_wait = int(wait_ms) if wait_ms is not None else base_wait
 
     steps: list[dict] = []
     for raw_tok in macro.split(","):
@@ -447,6 +494,7 @@ class XboxAgent:
         self._prev_hd_img: Optional[Image.Image] = None
         self._supports_v6_act: Optional[bool] = None
         self._supports_v6_pilot: Optional[bool] = None
+        self._game_profile: Optional[dict] = None
 
     def _clear_frame_cache(self):
         self._last_frame_path = None
@@ -579,6 +627,12 @@ class XboxAgent:
         self._slot_poll_ok.clear()
         self._clear_frame_cache()
         self._prev_hd_img = None
+        prof = load_game_profile(p)
+        self._game_profile = prof
+        if prof:
+            res["profile"] = prof["slug"]
+            if prof.get("guide_path"):
+                res["guide"] = prof["guide_path"]
         if not out_path:
             return res
         # Give the old title time to exit before polling so we don't capture the previous frame.
@@ -593,6 +647,10 @@ class XboxAgent:
         )
         ws["launch_status"] = res.get("status", "")
         ws["launched"] = p
+        if prof:
+            ws["profile"] = prof["slug"]
+            if prof.get("guide_path"):
+                ws["guide"] = prof["guide_path"]
         return ws
 
     # --- Screenshot helpers ---
@@ -908,8 +966,14 @@ class XboxAgent:
         target: str = "game",
         hold_ms: Optional[int] = None,
         wait_ms: Optional[int] = None,
+        preset: Optional[str] = None,
         settle: bool = True,
-        settle_max_ms: int = 1000,
+        settle_max_ms: Optional[int] = None,
+        still_pct: Optional[float] = None,
+        stable_polls: Optional[int] = None,
+        adaptive_settle: Optional[bool] = None,
+        wait_anim: bool = False,
+        profile: Optional[str] = None,
         verify_poll: bool = True,
         grid: bool = True,
         max_w: int = 768,
@@ -917,13 +981,31 @@ class XboxAgent:
         mode: str = "auto",
     ) -> dict:
         """
-        Execute a button or macro sequence + anti-fade settle + HD tile shot in 1 HTTPS RTT
+        Execute a button or macro sequence + anti-fade/adaptive settle + HD tile shot in 1 HTTPS RTT
         (via bridge v6 POST /act, with automatic fallback to v4/v5 /seq + /xshot),
         then render an annotated 768x460 VLM PNG with anti-loop/stuck detection.
         """
         t0 = time.monotonic()
         addr = resolve_target_addr(target)
-        steps = parse_macro_steps(macro, target=target, hold_ms=hold_ms, wait_ms=wait_ms)
+        is_dash = (addr == SLOT0_ADDR)
+        if profile is not None:
+            self._game_profile = load_game_profile(profile)
+        prof = (self._game_profile if not is_dash else None) or {}
+
+        eff_hold = hold_ms if hold_ms is not None else (None if preset else prof.get("hold_ms"))
+        eff_wait = wait_ms if wait_ms is not None else (None if preset else prof.get("wait_ms"))
+        eff_settle_max = int(settle_max_ms) if settle_max_ms is not None else int(prof.get("settle_max_ms", 1000))
+        eff_still_pct = float(still_pct) if still_pct is not None else float(prof.get("still_pct", 3.5))
+        eff_stable_polls = int(stable_polls) if stable_polls is not None else int(prof.get("stable_polls", 1))
+        eff_adaptive = bool(adaptive_settle) if adaptive_settle is not None else bool(prof.get("adaptive_settle", False))
+        eff_settle = bool(settle)
+        if wait_anim:
+            eff_settle = True
+            eff_settle_max = max(eff_settle_max, 3500)
+            eff_adaptive = True
+            eff_stable_polls = max(eff_stable_polls, 2)
+
+        steps = parse_macro_steps(macro, target=target, hold_ms=eff_hold, wait_ms=eff_wait, preset=preset)
         label = macro if isinstance(macro, str) else f"seq({len(steps)})"
         plan = self.shots.next_hd_cmd(fmt="rgb565", mode=mode, codec="rle", accel=1, fast_full=True)
 
@@ -941,8 +1023,11 @@ class XboxAgent:
                     "auto_neutral": True,
                     "verify_poll": verify_poll,
                     "use_press_sync": True,
-                    "settle": settle,
-                    "settle_max_ms": settle_max_ms,
+                    "settle": eff_settle,
+                    "settle_max_ms": eff_settle_max,
+                    "still_pct": eff_still_pct,
+                    "stable_polls": eff_stable_polls,
+                    "adaptive_settle": eff_adaptive,
                     "shot_cmd": plan["cmd"],
                 })
                 self._supports_v6_act = True
@@ -968,6 +1053,7 @@ class XboxAgent:
 
         self._clear_frame_cache()
         total_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        settle_info = bridge_meta.get("settle") if bridge_meta else None
         return self._finalize_vlm_turn(
             action_label=label,
             hd_img=hd_img,
@@ -979,6 +1065,8 @@ class XboxAgent:
                 "steps": len(steps),
                 "total_ms": total_ms,
                 "lan_ms": bridge_meta.get("lan_total_ms") if bridge_meta else None,
+                "settle_reason": settle_info.get("reason") if isinstance(settle_info, dict) else None,
+                "profile": prof.get("slug") if prof else None,
             },
             pkt_delta=pkt_delta,
             is_action=True,
@@ -1523,8 +1611,12 @@ def _format_compact(cmd: str, data) -> str:
         cmd == "launch" and data.get("vlm_path")
     ):
         parts = [f"T{int(data.get('turn', 0)):02d}", str(data.get("status_tag", "OK"))]
+        if data.get("profile"):
+            parts.append(f"profile={data['profile']}")
         if data.get("stop_reason"):
             parts.append(f"stop={data['stop_reason']}")
+        elif data.get("settle_reason") and data["settle_reason"] not in ("non_black", "still"):
+            parts.append(f"settle={data['settle_reason']}")
         if data.get("pkt_delta") is not None:
             parts.append(f"pkt+{data['pkt_delta']}")
         if data.get("pct_changed") is not None:
@@ -1537,6 +1629,8 @@ def _format_compact(cmd: str, data) -> str:
         if data.get("vlm_path"):
             parts.append(f"img={data['vlm_path']}")
         line = " | ".join(parts)
+        if data.get("guide"):
+            line = f"{line}\nGUIDE: {data['guide']}"
         if data.get("advice"):
             return f"{line}\nHINT: {data['advice']}"
         return line
@@ -1546,7 +1640,9 @@ def _format_compact(cmd: str, data) -> str:
         mode_s = f"remote={data.get('net_ms', 0)}ms" if data.get("remote_upgrade") else "local=0ms"
         return f"OK zoom | {sz_s} | {mode_s} | img={data.get('out_path', data.get('path', ''))}"
     if cmd == "launch":
-        return f"OK launch | {data.get('status', '')}"
+        prof_s = f" | profile={data['profile']}" if data.get("profile") else ""
+        guide_s = f"\nGUIDE: {data['guide']}" if data.get("guide") else ""
+        return f"OK launch | {data.get('status', '')}{prof_s}{guide_s}"
     if cmd == "ensure":
         return f"OK ensure | {data.get('ping', '')}"
     if cmd == "title":
@@ -1623,14 +1719,19 @@ def _build_daemon_rpc_args(args) -> dict:
             "mode": args.mode,
         }
     if cmd == "act":
+        preset = "hold" if args.hold else ("tap" if args.tap else None)
         return {
             "macro": args.macro,
             "out": os.path.abspath(args.out),
             "target": args.target,
             "hold_ms": args.hold_ms,
             "wait_ms": args.wait_ms,
+            "preset": preset,
             "settle": not args.no_settle,
             "settle_max_ms": args.settle_max_ms,
+            "still_pct": args.still_pct,
+            "wait_anim": args.wait_anim,
+            "profile": args.profile,
             "verify_poll": not args.no_poll,
             "grid": not args.no_grid,
             "max_w": args.max_w,
@@ -1773,8 +1874,13 @@ def _main(argv=None):
     pact.add_argument("--target", default="game")
     pact.add_argument("--hold-ms", type=int, default=None)
     pact.add_argument("--wait-ms", type=int, default=None)
+    pact.add_argument("--tap", action="store_true", help="Use crisp tap preset (120/180 ms)")
+    pact.add_argument("--hold", action="store_true", help="Use sustained hold preset (300/250 ms)")
     pact.add_argument("--no-settle", action="store_true")
-    pact.add_argument("--settle-max-ms", type=int, default=1000)
+    pact.add_argument("--settle-max-ms", type=int, default=None)
+    pact.add_argument("--still-pct", type=float, default=None)
+    pact.add_argument("--wait-anim", action="store_true", help="Adaptive LAN settle up to 3500 ms for animations/scoring")
+    pact.add_argument("--profile", default=None, help="Game timing profile slug in games/<slug>.json")
     pact.add_argument("--no-poll", action="store_true")
     pact.add_argument("--no-grid", action="store_true")
     pact.add_argument("--max-w", type=int, default=768)
@@ -1922,9 +2028,12 @@ def _main(argv=None):
         elif args.cmd == "look":
             out = xb.look(args.out, raw_path=args.raw, grid=(not args.no_grid), max_w=args.max_w, settle=args.settle, mode=args.mode)
         elif args.cmd == "act":
+            preset = "hold" if args.hold else ("tap" if args.tap else None)
             out = xb.act(
                 args.macro, args.out, target=args.target, hold_ms=args.hold_ms, wait_ms=args.wait_ms,
-                settle=(not args.no_settle), settle_max_ms=args.settle_max_ms, verify_poll=(not args.no_poll),
+                preset=preset, settle=(not args.no_settle), settle_max_ms=args.settle_max_ms,
+                still_pct=args.still_pct, wait_anim=args.wait_anim, profile=args.profile,
+                verify_poll=(not args.no_poll),
                 grid=(not args.no_grid), max_w=args.max_w, raw_path=args.raw, mode=args.mode,
             )
         elif args.cmd == "walk":

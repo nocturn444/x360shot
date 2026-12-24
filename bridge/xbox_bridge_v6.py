@@ -1331,14 +1331,29 @@ def _find_diff_centroid(raw, prev_raw, w, h, roi_y=(0, 720)):
     return (cx, cy, roi_cnt), pct_changed
 
 
-def lan_wait_settled(max_ms=1200, poll_ms=120, black_luma=12, still_pct=2.0, stable_polls=1, reset_first=True):
-    """Wait in LAN until screen is not black and stops changing rapidly."""
+def lan_wait_settled(
+    max_ms=1200,
+    poll_ms=120,
+    black_luma=12,
+    still_pct=2.0,
+    stable_polls=1,
+    reset_first=True,
+    adaptive=False,
+):
+    """Wait in LAN until screen is not black and stops changing rapidly.
+
+    When adaptive=True (for CRT/animated backgrounds), also treats a frame as settled
+    when motion drops sharply from a burst peak or hovers steadily at low baseline noise.
+    """
     t0 = time.monotonic()
     max_s = max(0.0, min(15.0, max_ms / 1000.0))
     poll_s = max(0.03, min(1.0, poll_ms / 1000.0))
     black_skips = 0
     polls = 0
     stable = 0
+    peak_pct = 0.0
+    saw_motion = False
+    pct_hist = []
     last_probe = None
 
     while True:
@@ -1349,25 +1364,59 @@ def lan_wait_settled(max_ms=1200, poll_ms=120, black_luma=12, still_pct=2.0, sta
         if p["luma"] < black_luma:
             black_skips += 1
             stable = 0
+            pct_hist.clear()
         else:
             if p["first"] and stable_polls <= 1:
                 # Non-black on first check and caller only needs anti-black settle
                 return {
-                    "settled": True, "polls": polls, "black_skips": black_skips,
+                    "settled": True, "reason": "non_black", "polls": polls, "black_skips": black_skips,
                     "settle_ms": round(elapsed * 1000.0, 1), "luma": p["luma"], "pct": p["pct"],
                 }
-            if not p["first"] and p["pct"] <= still_pct:
-                stable += 1
-                if stable >= stable_polls:
-                    return {
-                        "settled": True, "polls": polls, "black_skips": black_skips,
-                        "settle_ms": round(elapsed * 1000.0, 1), "luma": p["luma"], "pct": p["pct"],
-                    }
-            else:
-                stable = 0
+            if not p["first"]:
+                pct = float(p["pct"])
+                if pct <= still_pct:
+                    stable += 1
+                    if stable >= stable_polls:
+                        return {
+                            "settled": True, "reason": "still", "polls": polls, "black_skips": black_skips,
+                            "settle_ms": round(elapsed * 1000.0, 1), "luma": p["luma"], "pct": p["pct"],
+                        }
+                elif adaptive:
+                    pct_hist.append(pct)
+                    if pct > peak_pct:
+                        peak_pct = pct
+                    if peak_pct >= max(10.0, still_pct * 2.5):
+                        saw_motion = True
+                    calm_after_burst = saw_motion and pct <= min(12.0, peak_pct * 0.35)
+                    steady_baseline = (
+                        len(pct_hist) >= 3
+                        and max(pct_hist[-3:]) <= 15.0
+                        and (max(pct_hist[-3:]) - min(pct_hist[-3:])) <= 2.5
+                    )
+                    if calm_after_burst:
+                        stable += 1
+                        if stable >= stable_polls:
+                            return {
+                                "settled": True, "reason": "adaptive_calm",
+                                "polls": polls, "black_skips": black_skips,
+                                "peak_pct": round(peak_pct, 1),
+                                "settle_ms": round(elapsed * 1000.0, 1), "luma": p["luma"], "pct": p["pct"],
+                            }
+                    elif steady_baseline:
+                        return {
+                            "settled": True, "reason": "steady_baseline",
+                            "polls": polls, "black_skips": black_skips,
+                            "peak_pct": round(peak_pct, 1),
+                            "settle_ms": round(elapsed * 1000.0, 1), "luma": p["luma"], "pct": p["pct"],
+                        }
+                    else:
+                        stable = 0
+                else:
+                    stable = 0
         if elapsed >= max_s:
             return {
-                "settled": False, "polls": polls, "black_skips": black_skips,
+                "settled": False, "reason": "timeout", "polls": polls, "black_skips": black_skips,
+                "peak_pct": round(peak_pct, 1) if adaptive else None,
                 "settle_ms": round(elapsed * 1000.0, 1),
                 "luma": last_probe["luma"] if last_probe else None,
                 "pct": last_probe["pct"] if last_probe else None,
@@ -1389,11 +1438,12 @@ def handle_act(req):
     verify_poll = bool(req.get("verify_poll", True))
     use_press_sync = bool(req.get("use_press_sync", True))
     settle = bool(req.get("settle", True))
-    settle_max_ms = max(0, min(5000, int(req.get("settle_max_ms", 1000))))
+    settle_max_ms = max(0, min(8000, int(req.get("settle_max_ms", 1000))))
     settle_poll_ms = max(40, min(500, int(req.get("settle_poll_ms", 120))))
     black_luma = max(0, min(60, int(req.get("black_luma", 12))))
     still_pct = float(req.get("still_pct", 3.5))
     stable_polls = max(1, min(5, int(req.get("stable_polls", 1))))
+    adaptive_settle = bool(req.get("adaptive_settle", False))
     shot_cmd = req.get("shot_cmd", "SHOT full rgb565 1 rle 1")
     want_shot = bool(shot_cmd) and str(shot_cmd).strip().lower() != "none"
     if want_shot:
@@ -1437,6 +1487,7 @@ def handle_act(req):
                 still_pct=still_pct,
                 stable_polls=stable_polls,
                 reset_first=True,
+                adaptive=adaptive_settle,
             )
         except Exception as e:
             settle_info = {"settled": False, "error": str(e)}
@@ -2249,7 +2300,7 @@ class Handler(BaseHTTPRequestHandler):
                     "features": [
                         "shot_bin", "shot_delta", "seq", "strict_seq", "press", "ls",
                         "keepalive", "xshot", "xshot_keepalive", "act", "pilot",
-                        "focus_click", "goto",
+                        "focus_click", "goto", "adaptive_settle",
                     ],
                     "setmem_restricted": not ALLOW_ANY_SETMEM,
                     "xshot_v5": XSHOT.v5_capable,
