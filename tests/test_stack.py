@@ -1225,6 +1225,211 @@ class TestEndToEndV6Stack(unittest.TestCase):
             srv.server_close()
             mock.close()
 
+    def test_focus_click_strict_rect_pad_and_override(self):
+        token = "test-secret-rect-pad"
+        mock = MockXboxServers(v5_mode=True)
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        try:
+            bc = BridgeClient(url, token=token)
+            try:
+                # 4px above target_rect[1]=288 (Rooms CHALLENGES above PROGRESS) must NOT match by default (rect_pad=0)
+                mock.focus_pos = [640, 284]
+                mock.last_focus_bbox = None
+                mock.probe_seq = [(0, 90, "h0", 0, 0), (35, 90, "h1", 0, 0)]
+                _, _, meta_strict = bc.pilot({
+                    "mode": "focus_click",
+                    "target": "game",
+                    "target_x": 640,
+                    "target_y": 360,
+                    "target_rect": [480, 288, 800, 432],
+                    "start_pos": [640, 284],
+                    "axes": "y",
+                    "confirm": "none",
+                    "hold_ms": 40,
+                    "wait_ms": 40,
+                    "max_steps": 1,
+                    "settle": False,
+                })
+                self.assertEqual(meta_strict["steps_taken"], 1)
+
+                # Explicit rect_pad=16 opts back into padded matching (steps_taken=0)
+                mock.focus_press_reports.clear()
+                mock.probe_seq = [(0, 90, "h0", 0, 0)]
+                _, _, meta_padded = bc.pilot({
+                    "mode": "focus_click",
+                    "target": "game",
+                    "target_x": 640,
+                    "target_y": 360,
+                    "target_rect": [480, 288, 800, 432],
+                    "start_pos": [640, 284],
+                    "rect_pad": 16,
+                    "axes": "y",
+                    "confirm": "none",
+                    "hold_ms": 40,
+                    "wait_ms": 40,
+                    "max_steps": 1,
+                    "settle": False,
+                })
+                self.assertEqual(meta_padded["stop_reason"], "focused")
+                self.assertEqual(meta_padded["steps_taken"], 0)
+            finally:
+                bc.close()
+        finally:
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
+
+    def test_slot0_auto_activate_on_ws_connect(self):
+        token = "test-secret-auto-slot0"
+        mock = MockXboxServers(v5_mode=True)
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        s_srv, s_cli = socket.socketpair()
+        try:
+            bc = BridgeClient(url, token=token)
+            try:
+                self.assertTrue(bc.health()["auto_activate_slot0"])
+            finally:
+                bc.close()
+
+            with mod.PAD_LOCK:
+                mod.PAD["sock"] = s_srv
+                mod.PAD["connected"] = True
+                mod.PAD["active_slots"].clear()
+
+            # Disabled toggle skips send
+            mod.WI_AUTO_ACTIVATE = False
+            self.assertFalse(mod.maybe_auto_activate_slot0(s_srv, delay_s=0.0))
+
+            # Enabled toggle sends neutral frame for slot0 once and marks slot0 active
+            mod.WI_AUTO_ACTIVATE = True
+            self.assertTrue(mod.maybe_auto_activate_slot0(s_srv, delay_s=0.0))
+            s_cli.settimeout(1.0)
+            frame = s_cli.recv(64)
+            self.assertEqual(frame[0], 0x81)
+            payload = frame[2:2 + frame[1]].decode("ascii")
+            self.assertEqual(payload, mod.encode_pad({"slot": 0, "neutral": True}))
+            self.assertIn(0, mod.PAD["active_slots"])
+
+            # Subsequent call while slot0 already active is a no-op
+            self.assertFalse(mod.maybe_auto_activate_slot0(s_srv, delay_s=0.0))
+        finally:
+            with mod.PAD_LOCK:
+                mod.PAD["sock"] = None
+                mod.PAD["connected"] = False
+                mod.PAD["active_slots"].clear()
+            s_srv.close()
+            s_cli.close()
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
+
+    def test_qa_smoke_runner(self):
+        import qa_smoke
+        token = "test-secret-smoke"
+        mock = MockXboxServers(v5_mode=True)
+        mod, srv, url = _load_bridge_v6(mock.xbdm_port, mock.xshot_port, token)
+        try:
+            # Teach mock FPS and consolefeatures temp responses cleanly
+            orig_xshot = mock._handle_xshot
+            orig_xbdm = mock._handle_xbdm
+
+            def smoke_xshot(conn):
+                r = None
+                try:
+                    r = conn.makefile("rb")
+                    while True:
+                        line = r.readline()
+                        if not line:
+                            break
+                        cmd = line.decode("latin1").strip()
+                        mock.xshot_cmds.append(cmd)
+                        if cmd.startswith("FPS "):
+                            conn.sendall(b"OK v=5 ms=1500 flips=90 fps_x10=600 min_us=16500 max_us=16800 p1_dpkt=12\n")
+                        else:
+                            # Replay standard single-line handling via minimal delegation
+                            if cmd == "PING":
+                                conn.sendall(b"OK x360shot v5\n")
+                            elif cmd == "STATE":
+                                s_parts = [
+                                    f"s{i}={mock.reports[i]}0{i}{mock.pkt[i]:08x}00000001"
+                                    for i in range(4)
+                                ]
+                                conn.sendall(f"OK v=4 fb=0x1e000000 res=1280x720 fid=1 dgen=1 {' '.join(s_parts)} state_us=10\n".encode())
+                            elif cmd.startswith("PRESS "):
+                                toks = cmd.split()
+                                slot = int(toks[1])
+                                mock.pkt[slot] += 2
+                                conn.sendall(f"OK v=5 slot={slot} dpkt=2 hold_dpkt=1 hold_ms=40 flips=2\n".encode())
+                            elif cmd.startswith("TILEHASH"):
+                                conn.sendall(b"OK v=5 first=1 changed=0 total=920 pct_x10=0 luma=90 hash=0011223344556677 bbox=0,0,1,1 us=20000 flips=1\n")
+                            elif cmd.startswith("SHOT "):
+                                conn.sendall(_make_x3s1_full_rgb565_raw(1280, 720, mock.screen_color, mock.screen_box))
+                            else:
+                                conn.sendall(b"ERR UNKNOWN\n")
+                except OSError:
+                    pass
+                finally:
+                    if r is not None:
+                        try:
+                            r.close()
+                        except OSError:
+                            pass
+                    conn.close()
+
+            def smoke_xbdm(conn):
+                r = None
+                try:
+                    conn.sendall(b"201- connected\r\n")
+                    r = conn.makefile("rb")
+                    while True:
+                        line = r.readline()
+                        if not line:
+                            break
+                        cmd = line.decode("latin1").strip()
+                        mock.xbdm_cmds.append(cmd)
+                        if cmd == "bye":
+                            conn.sendall(b"200- bye\r\n")
+                            break
+                        elif cmd == "xbeinfo running":
+                            conn.sendall(b'202- multiline\r\nname="\\Device\\Mass0\\Apps\\Aurora\\Aurora.xex"\r\n.\r\n')
+                        elif cmd.startswith("consolefeatures ver=2 type=15"):
+                            conn.sendall(b"200- 0x4b\r\n")  # 75 C
+                        else:
+                            conn.sendall(b"200- ok\r\n")
+                except OSError:
+                    pass
+                finally:
+                    if r is not None:
+                        try:
+                            r.close()
+                        except OSError:
+                            pass
+                    conn.close()
+
+            mock._handle_xshot = smoke_xshot
+            mock._handle_xbdm = smoke_xbdm
+            with tempfile.TemporaryDirectory() as td:
+                xb = XboxAgent(BridgeClient(url, token=token), state_file=os.path.join(td, "smoke.json"))
+                try:
+                    rep = qa_smoke.run_smoke(xb, fps_ms=100, probe_input=True, target="aurora")
+                finally:
+                    xb.bridge.close()
+            self.assertTrue(rep["ok"], rep)
+            names = [c["name"] for c in rep["checks"]]
+            self.assertEqual(
+                names,
+                ["health", "x360shot_ping", "state", "title", "temps", "fps", "look", "zoom", "input_probe"],
+            )
+            mock._handle_xshot = orig_xshot
+            mock._handle_xbdm = orig_xbdm
+        finally:
+            mod.XSHOT.close()
+            srv.shutdown()
+            srv.server_close()
+            mock.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -39,6 +39,7 @@ BIND_PORT = int(os.environ.get("BRIDGE_PORT", "8080"))
 PAD_PORT = int(os.environ.get("PAD_PORT", "3000"))
 ALLOW_ANY_PAD_IP = os.environ.get("ALLOW_ANY_PAD_IP", "0") == "1"
 ALLOW_ANY_SETMEM = os.environ.get("ALLOW_ANY_SETMEM", "0") == "1"
+WI_AUTO_ACTIVATE = os.environ.get("WI_AUTO_ACTIVATE", "1") != "0"
 
 LOCK = threading.Lock()
 XSHOT_LOCK = threading.Lock()
@@ -1641,7 +1642,8 @@ def handle_pilot(req):
         tx = max(0, min(1280, int(req["target_x"])))
         ty = max(0, min(720, int(req["target_y"])))
         raw_rect = req.get("target_rect")
-        if raw_rect is not None:
+        has_explicit_rect = raw_rect is not None
+        if has_explicit_rect:
             if not isinstance(raw_rect, (list, tuple)) or len(raw_rect) != 4:
                 raise ValueError("target_rect must be [x0, y0, x1, y1]")
             target_rect = [int(v) for v in raw_rect]
@@ -1649,6 +1651,9 @@ def handle_pilot(req):
                 raise ValueError("target_rect must satisfy x0 <= x1 and y0 <= y1")
         else:
             target_rect = [tx - 80, ty - 60, tx + 80, ty + 60]
+
+        rect_pad = max(0, min(64, int(req.get("rect_pad", 0))))
+        has_explicit_tol = (req.get("tol_x") is not None) or (req.get("tol_y") is not None)
 
         raw_confirm = req.get("confirm", "a")
         confirm_btn = None if raw_confirm is None else str(raw_confirm).strip().lower()
@@ -1686,9 +1691,11 @@ def handle_pilot(req):
         def _in_target(pos):
             px, py = pos[0], pos[1]
             in_rect = (
-                (target_rect[0] - 16) <= px <= (target_rect[2] + 16)
-                and (target_rect[1] - 16) <= py <= (target_rect[3] + 16)
+                (target_rect[0] - rect_pad) <= px <= (target_rect[2] + rect_pad)
+                and (target_rect[1] - rect_pad) <= py <= (target_rect[3] + rect_pad)
             )
+            if has_explicit_rect and not has_explicit_tol:
+                return in_rect
             return in_rect or (abs(px - tx) <= tol_x and abs(py - ty) <= tol_y)
 
         def _focus_candidates(pos):
@@ -2079,6 +2086,28 @@ def ws_send_text(msg):
             raise ConnectionError(f"pad send failed: {e}")
 
 
+def maybe_auto_activate_slot0(conn=None, delay_s=0.05):
+    """Send an initial neutral frame on slot0 after WS handshake so WI360 v0.2.0 registers P1 on cold boot."""
+    if not WI_AUTO_ACTIVATE:
+        return False
+    if delay_s > 0:
+        time.sleep(delay_s)
+    with PAD_LOCK:
+        if conn is not None and PAD["sock"] is not conn:
+            return False
+        if PAD["sock"] is None:
+            return False
+        if 0 in PAD["active_slots"]:
+            return False
+    try:
+        ws_send_text(encode_pad({"slot": 0, "neutral": True}))
+        print("[PAD] slot0 auto-activado (neutral).", flush=True)
+        return True
+    except Exception as e:
+        print(f"[PAD] auto-activar slot0 fallo: {e}", flush=True)
+        return False
+
+
 def ws_server_loop():
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2126,6 +2155,7 @@ def ws_server_loop():
                 PAD["connected"] = True
                 PAD["active_slots"].clear()
             print(f"[PAD] Xbox conectada desde {addr[0]}!", flush=True)
+            maybe_auto_activate_slot0(conn)
             while True:
                 hdr = conn.recv(2)
                 if len(hdr) < 2:
@@ -2224,6 +2254,7 @@ class Handler(BaseHTTPRequestHandler):
                     "setmem_restricted": not ALLOW_ANY_SETMEM,
                     "xshot_v5": XSHOT.v5_capable,
                     "wi_base": f"0x{SLOT0_ADDR:08x}",
+                    "auto_activate_slot0": WI_AUTO_ACTIVATE,
                 })
         if not self.auth_ok():
             return self.send_json(401, {"error": "unauthorized"})
